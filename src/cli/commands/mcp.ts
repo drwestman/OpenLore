@@ -704,7 +704,8 @@ export const TOOL_DEFINITIONS = [
       'graph computation, never an LLM guess. kinds: calls, reaches, ' +
       'impacts, dead, safe-to-change (structural); decision-current (is a recorded decision still ' +
       'authoritative or superseded?); decision-governed (a symbol); endpoint-implemented, ' +
-      'endpoint-consumed ("METHOD /path"). "unverifiable" is first-class when the claim hits a ' +
+      'endpoint-consumed ("METHOD /path"); tested (a symbol: does a test assert on its output?). ' +
+      '"unverifiable" is first-class when the claim hits a ' +
       'dynamic-dispatch blind spot or names an unknown decision — hedge or read the source. Run ' +
       'analyze_codebase first for structural kinds.',
     inputSchema: {
@@ -714,7 +715,7 @@ export const TOOL_DEFINITIONS = [
         directory: { type: 'string', description: DIR_DESC },
         kind: {
           type: 'string',
-          enum: ['calls', 'reaches', 'dead', 'impacts', 'safe-to-change', 'decision-current', 'decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current'],
+          enum: ['calls', 'reaches', 'dead', 'impacts', 'safe-to-change', 'decision-current', 'decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current', 'tested'],
           description: 'The kind of claim to verify.',
         },
         subject: { type: 'string', description: 'A symbol; a decision id; "METHOD /path"; or a leaseToken.' },
@@ -1265,7 +1266,7 @@ export const TOOL_DEFINITIONS = [
       'USE THIS WHEN: you have a BMAD story, a feature description, or a spec delta request, ' +
       'and want to create a structured OpenSpec change proposal before writing any code. ' +
       'Combines orient + search_specs + analyze_impact to produce a pre-filled ' +
-      'openspec/changes/{slug}/proposal.md — no LLM required. ' +
+      '<spec root>/changes/{slug}/proposal.md (spec root = openspecPath, default openspec) — no LLM required. ' +
       'Output includes affected domains, touched requirements, risk scores, and insertion points. ' +
       'Run analyze_codebase first; spec index optional (degrades gracefully).',
     inputSchema: {

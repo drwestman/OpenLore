@@ -26,8 +26,7 @@
 ## Build next
 
 **Core accuracy first (owner, 2026-11-15):** fix what makes the evidence agents receive wrong or
-noisy, one PR each, before more P1 work. Next: [`spec-framework-neutrality`](openspec/changes/spec-framework-neutrality)
-group 5 (the remaining `openspec/` sites honor `openspecPath`), then the P0 row below.
+noisy, one PR each, before more P1 work. Next: the P0 row below.
 
 Shipped since 3.6.0 for the same reason:
 
@@ -39,7 +38,7 @@ Shipped since 3.6.0 for the same reason:
   hooks, status line and Pi find the project by one rule (#768).
 - **Served text:** OpenAPI enum changes read as values (#767); every MCP tool input has a
   description (#769); spec text is labeled reviewed only when it is, and spec paths follow
-  `openspecPath` (#771, #773).
+  `openspecPath` (#771, #773); every other read and write of the corpus follows it too (#798).
 - **Install and CI:** a user-scope install wires the edit-time hooks (#762); CI runs every
   integration test that can check something there (#770).
 - **Test selection, measured:** `npm run bench:select-tests` replays recent commits and checks
@@ -52,6 +51,11 @@ Shipped since 3.6.0 for the same reason:
 - **Dogfooding `blast_radius`:** an empty ADR `**Domains**:` line no longer names `## Context`
   (#787); domain-level ADR matches are one line, not one per ADR (#788); the diff itself is not
   reported as index staleness (#789).
+- **Test evidence (#799):** each test-to-symbol link says whether a test asserts on the symbol's own
+  result, only calls it, or only reaches it, without running anything; `verify_claim` kind `tested`
+  is confirmed only with an asserting test (file, test, line), and `verify_change` flags a changed
+  symbol no recognized test asserts on. A hand-read check on this repository found 257 of 257
+  `asserts-on` links correct ([`2026-11-21-add-test-evidence-claims`](openspec/changes/archive/2026-11-21-add-test-evidence-claims)).
 - **Hook findings and health:** a swallowed error moved across files counts as moved, and its
   fallback is named (#777); a failed hook run records why (#778).
 
@@ -68,7 +72,7 @@ Shipped since 3.6.0 for the same reason:
 | 1 | [`ship-claude-code-plugin`](openspec/changes/ship-claude-code-plugin) ([PR #727](https://github.com/clay-good/OpenLore/pull/727), merged; dogfooding, the 3.7.0 pin, and the directory submission remain) | Hooks and tools arrive with one install and stay current | — |
 | 2 | `hook-reliability` (shipped; [archived](openspec/changes/archive/2026-11-15-hook-reliability)) | Hooks never slow or break a session, each finding is said once, and index progress goes to the status line, not the agent | — |
 | 3 | `reframe-governance-as-agent-evidence` (shipped; [archived](openspec/changes/archive/2026-11-15-reframe-governance-as-agent-evidence); task 2.1 not doing) | One small plugin set; governance arrives as quiet findings with proof and one action | — |
-| 4 | [`spec-framework-neutrality`](openspec/changes/spec-framework-neutrality) (groups 1-4 merged: #751, #753, #754, #756, #772; group 5 in progress: #771, #773) | OpenSpec, Spec Kit and BMAD are detected; none is required; "no specs" is an honest state, never a zero | can start any time |
+| 4 | [`spec-framework-neutrality`](openspec/changes/spec-framework-neutrality) (groups 1-5 merged: #751, #753, #754, #756, #772, #771, #773, #798; next: group 6, the Spec Kit adapter) | OpenSpec, Spec Kit and BMAD are detected; none is required; "no specs" is an honest state, never a zero | can start any time |
 | 5 | [`curate-product-surface`](openspec/changes/curate-product-surface) | Fewer, current skills and docs, so nothing stale misleads the agent | 1, 3 |
 
 ## P2: next, after P1 ships
@@ -79,7 +83,7 @@ that carries it today, or what it builds on.
 | Item (no folder yet) | What it does for the agent | Carried by |
 |------|----------------------------|------------|
 | `stop-hook-speaks-to-agent` | The before-stop receipt reaches the agent, not only the user, and is silent when nothing is new | `add-verification-feedback-loop` |
-| `intent-check-at-stop` | Before stop, the change is checked against the intent it touches: requirements, asserting tests, decisions | `add-test-evidence-claims`, `adopt-spec-link-status-vocabulary` |
+| `intent-check-at-stop` | Before stop, the change is checked against the intent it touches: requirements, asserting tests, decisions | `add-test-evidence-claims` (shipped, #799), `adopt-spec-link-status-vocabulary` |
 | `test-failure-localization` | A failed test or command points at the line that emitted the error and the changed code that reaches it | `add-log-anchor-conclusions` |
 | `first-session-experience` | The first prompt in a repo gets a short digest; a plan prompt is oriented. Build progress is `hook-reliability` group 9 | `adopt-agent-context-interop`, `add-openspec-proposal-orientation` |
 | `proven-fact-memory` | Durable facts are kept because a session proved them (a failing test and the change that fixed it, a recorded decision, a reverted change), not only when an agent calls `remember`; each is kept or retired by whether later sessions use it. Today memory is code-anchored and goes stale on its own, but what is remembered depends on an opt-in tool | builds on `remember`/`recall` (memory triggers, claim verdicts, anchor verdicts) and the session ledger |
@@ -87,7 +91,6 @@ that carries it today, or what it builds on.
 | Change | Why it helps the agent |
 |--------|------------------------|
 | [`add-verification-feedback-loop`](openspec/changes/add-verification-feedback-loop) | One receipt names every break the diff causes, with proof, while the agent can still fix it |
-| [`add-test-evidence-claims`](openspec/changes/add-test-evidence-claims) | Before it says "this is tested," it knows if a test asserts on the symbol, only calls it, or only reaches it |
 | [`adopt-spec-link-status-vocabulary`](openspec/changes/adopt-spec-link-status-vocabulary) | It sees when it touches code that a requirement covers but no test reaches, or that no requirement asks for |
 | [`add-log-anchor-conclusions`](openspec/changes/add-log-anchor-conclusions) | It starts at the line that emitted an error instead of grepping fragments of a message |
 | [`adopt-agent-context-interop`](openspec/changes/adopt-agent-context-interop) | A few lines of repository shape once per session and five short skills, not a long file every turn |

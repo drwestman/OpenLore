@@ -49,7 +49,7 @@ import { Type, type TObject, type TSchema } from 'typebox';
 import { execFile, spawn } from 'node:child_process';
 import { openSync, closeSync, readFileSync, existsSync } from 'node:fs';
 import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
-import { basename, delimiter, dirname, join, resolve as resolvePath } from 'node:path';
+import { basename, delimiter, dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -85,6 +85,7 @@ import {
   specCorpusContentProvenance,
 } from '../core/services/served-content.js';
 import { safeJoin } from '../utils/path-confinement.js';
+import { resolveOpenspecDir } from '../utils/openspec-dir.js';
 import { isOpenloreProject, openloreProjectRoot } from '../utils/project-root.js';
 import { globalOpenLoreConfigPath, readConfigObject, readLayeredConfig, readLayeredConfigSync } from '../utils/config-layers.js';
 // Functional readiness for the footer status. `health.ts` is kept dependency-light on purpose so
@@ -1259,7 +1260,11 @@ async function readDigest(cwd: string): Promise<string> {
 export async function readSpecIndex(cwd: string): Promise<string> {
   try {
     const { readdir } = await import('node:fs/promises');
-    const dirs = (await readdir(safeJoin(cwd, join('openspec', 'specs')), { withFileTypes: true }))
+    // The spec root is this project's `openspecPath` (confined to the project; default `openspec`).
+    const raw = await readLayeredConfig(safeJoin(cwd, join(OPENLORE_DIR, 'config.json'))).catch(() => null);
+    const specRoot = resolveOpenspecDir(cwd, typeof raw?.openspecPath === 'string' ? raw.openspecPath : undefined);
+    // safeJoin: a committed `<root>/specs` symlink must not list a folder outside the project.
+    const dirs = (await readdir(safeJoin(cwd, join(relative(cwd, specRoot), 'specs')), { withFileTypes: true }))
       .filter((d) => d.isDirectory()).map((d) => d.name).sort();
     if (dirs.length === 0) return '';
     const shown = dirs.slice(0, PI_SPEC_INDEX_MAX_DOMAINS);
@@ -1428,9 +1433,9 @@ export const NAV_TOOLS: NavToolSpec[] = [
     name: 'verify_claim',
     label: 'openlore verify_claim',
     description: 'Verify a structural claim against the graph before asserting it — "X is dead", "Y calls Z", "Z is safe to change" — or a decision-authority claim ("ADR abc12345 governs this") before citing it, and get a deterministic verdict (confirmed / refuted / unverifiable) with a citation receipt.',
-    guideline: 'Before you tell the user a structural fact ("X is dead", "Y calls Z", "this is safe to change"), or cite a decision id to a human, call openlore_verify_claim with `kind` and `subject` (and `object` for relational kinds: calls, reaches, impacts). For `decision-current`, `subject` is the 8-character decision id — a "refuted" verdict names the live superseder to cite instead. An "unverifiable" verdict means hedge or read the source rather than assert.',
+    guideline: 'Before you tell the user a structural fact ("X is dead", "Y calls Z", "this is safe to change"), or cite a decision id to a human, call openlore_verify_claim with `kind` and `subject` (and `object` for relational kinds: calls, reaches, impacts). For `decision-current`, `subject` is the 8-character decision id — a "refuted" verdict names the live superseder to cite instead. Before you say code is tested, use `tested`: it is confirmed only when a test asserts on the symbol\'s output. An "unverifiable" verdict means hedge or read the source rather than assert.',
     parameters: Type.Object({
-      kind: StringEnum(['calls', 'reaches', 'dead', 'impacts', 'safe-to-change', 'decision-current', 'decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current'] as const, { description: 'REQUIRED. The kind of claim to verify.' }),
+      kind: StringEnum(['calls', 'reaches', 'dead', 'impacts', 'safe-to-change', 'decision-current', 'decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current', 'tested'] as const, { description: 'REQUIRED. The kind of claim to verify.' }),
       subject: Type.String({ description: 'REQUIRED. A symbol; a decision id; "METHOD /path"; or a leaseToken.' }),
       object: Type.Optional(Type.String({ description: 'The second symbol — required for relational kinds (calls, reaches, impacts).' })),
     }),

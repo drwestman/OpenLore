@@ -16,8 +16,7 @@
 import { execFileSync } from 'node:child_process';
 
 /** Advisories with no applicable fix. Each needs a reason and a clearing condition. */
-const ALLOWLIST = {
-};
+const ALLOWLIST = {};
 
 const GATED = new Set(['high', 'critical']);
 
