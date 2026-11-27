@@ -4097,6 +4097,14 @@ Clean ancestor bundle imports must apply Git changes through the same closure, r
 - **THEN** the script installs the built CLI using `BUN_INSTALL/bin` or the default `$HOME/.bun/bin`
 - **AND** it verifies that the globally exposed command reports the checkout's manifest version
 
+- `install.sh` must also copy every skill directory containing `SKILL.md` from the checkout's `skills/` directory into the user's global skill directories (`~/.gemini/config/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, plus any non-symlink `~/.gemini/antigravity-cli/skills` or `~/.gemini/skills` directories), replacing stale OpenLore skill files while leaving unrelated skills untouched.
+
+#### Scenario: Sync canonical skills globally via install.sh
+- **GIVEN** the checkout contains `skills/<name>/SKILL.md` directories and global skill targets may hold outdated OpenLore copies or unrelated skills
+- **WHEN** a user invokes `install.sh`
+- **THEN** each `skills/<name>/` directory is copied cleanly into the global skill targets with permissions preserved
+- **AND** unrelated skills in those directories remain untouched
+
 - `openlore install` must write into hook and MCP commands the runtime the user names with `--runtime <node|bun>` (or `OPENLORE_RUNTIME`; the flag wins), and otherwise the runtime that ran the install. It must refuse an unknown runtime, or one it cannot find, before writing anything. It must never take a runtime from a `PATH` entry that is relative or inside the current working directory. — discovered via bug report on 2026-10-20, root cause: a bun-installed `openlore` starts with `#!/usr/bin/env node`, so the installer always ran under node and recorded node in `~/.claude/settings.json`.
 
 #### Scenario: Wire bun for a bun-installed openlore
