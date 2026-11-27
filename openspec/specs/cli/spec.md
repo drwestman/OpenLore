@@ -4105,6 +4105,20 @@ Clean ancestor bundle imports must apply Git changes through the same closure, r
 - **THEN** each `skills/<name>/` directory is copied cleanly into the global skill targets with permissions preserved
 - **AND** unrelated skills in those directories remain untouched
 
+- `install.sh` must also allow all OpenLore MCP tools in `~/.gemini/antigravity-cli/settings.json` by ensuring `"mcp(openlore/*)"` is present in `permissions.allow`, creating the settings file with user-only (`0600`) permissions when missing, preserving existing settings and formatting when present, skipping duplicate entries when already allowed, and refusing to overwrite invalid JSON or non-object/non-array permission fields.
+
+#### Scenario: Allow OpenLore MCP tools in Antigravity CLI settings via install.sh
+- **GIVEN** `~/.gemini/antigravity-cli/settings.json` is absent or contains existing Antigravity CLI settings without `"mcp(openlore/*)"` in `permissions.allow`
+- **WHEN** a user invokes `install.sh`
+- **THEN** `"mcp(openlore/*)"` is present in `permissions.allow` while existing keys, rules, and formatting are preserved
+- **AND** re-running `install.sh` when `"mcp(openlore/*)"` is already present leaves the file unchanged
+
+#### Scenario: Refuse to overwrite invalid or unsafe Antigravity CLI settings via install.sh
+- **GIVEN** `~/.gemini/antigravity-cli/settings.json` contains invalid JSON, non-object/non-array permission fields, or is a dangling symlink or non-regular file
+- **WHEN** a user invokes `install.sh`
+- **THEN** the existing target is left unmodified
+- **AND** `install.sh` reports the refusal to stderr and exits non-zero
+
 - `openlore install` must write into hook and MCP commands the runtime the user names with `--runtime <node|bun>` (or `OPENLORE_RUNTIME`; the flag wins), and otherwise the runtime that ran the install. It must refuse an unknown runtime, or one it cannot find, before writing anything. It must never take a runtime from a `PATH` entry that is relative or inside the current working directory. — discovered via bug report on 2026-10-20, root cause: a bun-installed `openlore` starts with `#!/usr/bin/env node`, so the installer always ran under node and recorded node in `~/.claude/settings.json`.
 
 #### Scenario: Wire bun for a bun-installed openlore
