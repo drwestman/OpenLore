@@ -6,12 +6,18 @@
  *
  * | Moment        | Claude Code event            | Receipt                                                     |
  * |---------------|------------------------------|-------------------------------------------------------------|
- * | `before-edit` | `PreToolUse` (edit tools)    | the target is a generated file: its source and command      |
+ * | `after-read`  | `PostToolUse` (`Read`)       | the first read of a file this session: its first-touch      |
+ * |               |                              | briefing (`file-briefing.ts`); a repeat read is settled by  |
+ * |               |                              | the `hook-read.ts` fast entry before the CLI loads          |
+ * | `before-edit` | `PreToolUse` (edit tools)    | the target is a generated file: its source and command;     |
+ * |               |                              | a file not read (Read tool) or edited this session: its     |
+ * |               |                              | briefing; a file read but not yet edited: its tests line    |
  * | `after-tools` | `PostToolUse` (edit tools)   | the edit recorded for the session ledger; new ledger facts; |
  * |               |                              | generated-file, phantom-reference and check-weakening facts |
  * |               |                              | for the edited file                                         |
- * | `before-stop` | `Stop`                       | the `verify_change` receipt for the session's diff, shown   |
- * |               |                              | to the user; the agent sees it only as a policy block       |
+ * | `before-stop` | `Stop`                       | the `verify_change` receipt for the session's diff: open    |
+ * |               |                              | findings new since the last stop are handed back to the     |
+ * |               |                              | agent once (a `block` reason); the rest is the user's line  |
  * | `after-compact` | `SessionStart` (`compact`)  | the handoff briefing of the in-flight change                |
  * | `before-subagent` | `PreToolUse` (`Agent|Task`) | nothing: queues the sub-agent's task                      |
  * | `subagent-start` | `SubagentStart`            | the sub-agent's task-scoped briefing and the board's peers  |
@@ -19,27 +25,32 @@
  * Every hook reads the harness payload from stdin and prints at most one budgeted receipt as the
  * event's `additionalContext`; it prints nothing when it has nothing new. A fact already delivered
  * under the payload's `session_id` is not repeated. Hooks are advisory: they exit 0, and on a
- * timeout or an error they print nothing. Only a finding code the repository's `enforcement.policy`
- * makes blocking can block, and only at `before-stop`. A moment is turned off with
+ * timeout or an error they print nothing. Only `before-stop` holds the agent: once for findings new
+ * since the last stop (the hand-back, never on a stop it already held), and for a finding code the
+ * repository's `enforcement.policy` makes blocking. A moment is turned off with
  * `hooks.<moment>: false` in `.openlore/config.json`.
  */
 
 import { Command } from 'commander';
 import { createHash } from 'node:crypto';
 import { sanitizeForTerminal, screenJsonText } from '../../utils/misc.js';
-import { readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { readStdin } from '../../utils/stdin.js';
+import { redactSecretString } from '../../core/services/secret-redaction.js';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { readStdin, takePreReadStdin } from '../../utils/stdin.js';
+import { repoPath } from '../hook-target.js';
 import { withLoggerOptions } from '../../utils/logger.js';
-import { OPENLORE_DIR } from '../../constants.js';
+import { ARTIFACT_SLIM_DIGEST, OPENLORE_DIR } from '../../constants.js';
 import { openloreProjectRoot } from '../../utils/project-root.js';
 import { errorReason, recordHookRun, type HookOutcome } from '../../core/services/hook-health.js';
-import { HOOK_MOMENTS, findingIdentity, markFixed, markOpen, markShown, readSession, wasShown, writeSession, type FindingProof, type HookMoment } from '../../core/services/hook-session.js';
+import { HOOK_MOMENTS, armWait, claimFirstTouch, findingIdentity, markBriefed, markFixed, markHandedBack, markOpen, markPushed, markSettledAtStop, markShown, markUsed, momentDisabled, oldestUnusedSymbolLine, readSession, rearmWaits, releaseAwaitedEdits, testsStated, wasBriefed, wasHandedBack, wasShown, writeSession, type FindingProof, type HookMoment, type PushedKind, type PushedRefs, type SessionRecord } from '../../core/services/hook-session.js';
 
-export { HOOK_MOMENTS, type HookMoment };
+export { HOOK_MOMENTS, repoPath, type HookMoment };
 
 /** The harness event each moment is wired to (Claude Code). */
 export const HOOK_EVENT: Record<HookMoment, string> = {
+  // After the Read tool returns: the briefing arrives beside the text the agent asked for.
+  'after-read': 'PostToolUse',
   'before-edit': 'PreToolUse',
   'after-tools': 'PostToolUse',
   'before-stop': 'Stop',
@@ -50,13 +61,13 @@ export const HOOK_EVENT: Record<HookMoment, string> = {
 };
 
 /** Per-moment budget, in characters of the printed receipt (about four characters a token). */
-const BUDGET_CHARS: Record<HookMoment, number> = { 'before-edit': 1600, 'after-tools': 4800, 'before-stop': 8000, 'after-compact': 8000, 'before-subagent': 0, 'subagent-start': 6000 };
+const BUDGET_CHARS: Record<HookMoment, number> = { 'after-read': 1600, 'before-edit': 1600, 'after-tools': 4800, 'before-stop': 8000, 'after-compact': 8000, 'before-subagent': 0, 'subagent-start': 6000 };
 /**
  * Hard time limit per moment, timed in-process; past it the hook prints nothing. before-edit,
  * after-tools, and before-stop were set from measurement (hook-reliability design section 2,
  * `npm run bench:hooks`); each stays below its harness timeout in `MANAGED_HOOKS`.
  */
-export const TIMEOUT_MS: Record<HookMoment, number> = { 'before-edit': 3_000, 'after-tools': 6_000, 'before-stop': 20_000, 'after-compact': 30_000, 'before-subagent': 5_000, 'subagent-start': 10_000 };
+export const TIMEOUT_MS: Record<HookMoment, number> = { 'after-read': 3_000, 'before-edit': 3_000, 'after-tools': 6_000, 'before-stop': 20_000, 'after-compact': 30_000, 'before-subagent': 5_000, 'subagent-start': 10_000 };
 const STDIN_MAX_BYTES = 8 * 1024 * 1024;
 
 const SEVERITY_RANK: Record<string, number> = { critical: 0, error: 1, warning: 2, info: 3 };
@@ -74,7 +85,20 @@ const SEVERITY_RANK: Record<string, number> = { critical: 0, error: 1, warning: 
 export type HookAction = 'fix' | 'decide' | 'raise';
 // A disclosure (severity `info`: what was not observed) states a limit, not a problem, so it
 // carries no action.
-export interface HookItem { key: string; severity: string; text: string; next?: string; action?: HookAction; code?: string; subject?: string; proof?: FindingProof; id?: string; check?: string; file?: string }
+export interface HookItem {
+  key: string; severity: string; text: string; next?: string; action?: HookAction; code?: string; subject?: string; proof?: FindingProof; id?: string; check?: string; file?: string;
+  /** The fact behind the finding (verify_change's `nextAction`), printed as `fact:` beside its action. */
+  fact?: string;
+  /** The line's kind and what it names, for the evidence-yield record (change: add-pushed-evidence-yield). */
+  pushed?: PushedRefs & { kind: PushedKind };
+  /** A first-touch briefing line: stated once per file, never again, so it is not a shown finding. */
+  once?: true;
+  /**
+   * The stop may hand it back to the agent: an exact, registered finding (or a still-set env key)
+   * whose identity holds while the agent works. Everything else is the user's line.
+   */
+  handBack?: true;
+}
 
 /** A finding item states its evidence: a file, a cited line, or a receipt discriminator. */
 export function hasProof(item: HookItem): boolean {
@@ -86,7 +110,7 @@ function proofLabel(item: HookItem): string | undefined {
   const p = item.proof;
   if (!p?.path) return undefined;
   const line = p.lineText?.trim();
-  return line && !item.text.includes(line) ? `proof: ${p.path}: ${line.length > 80 ? `${line.slice(0, 79)}…` : line}` : `proof: ${p.path}`;
+  return line && !item.text.includes(line) ? `proof: ${p.path}: ${redactSecretString(line.length > 80 ? `${line.slice(0, 79)}…` : line)}` : `proof: ${p.path}`;
 }
 
 export interface HookPayload {
@@ -100,7 +124,17 @@ export interface HookPayload {
   exit?: number;
   /** The shell call was interrupted before it finished. */
   interrupted?: boolean;
+  /**
+   * The last {@link MAX_OUTPUT_TAIL_CHARS} characters of a FAILED shell call's output (non-zero
+   * exit): Claude Code's `PostToolUseFailure` `error` text, or the `tool_response` text. Absent for
+   * a successful call, so nothing is matched for it (change: add-log-anchor-conclusions).
+   */
+  outputTail?: string;
+  /** The harness event that ran the hook (`PostToolUseFailure` for a failed Claude Code shell call). */
+  hookEvent?: string;
   stopHookActive: boolean;
+  /** Whether the payload carries `stop_hook_active` at all (a harness may not send it). */
+  stopHookActiveKnown?: boolean;
   /** An Agent/Task tool call: the sub-agent's task and type. */
   agentPrompt?: string;
   subagentType?: string;
@@ -135,20 +169,39 @@ export function parseHookPayload(raw: string): HookPayload {
     const m = typeof p.error === 'string' ? /exit code (\d+)/i.exec(p.error) : null;
     exit = m ? Number(m[1]) : 1;
   }
+  const command = patch === undefined && typeof input.command === 'string' && input.command ? input.command : undefined;
+  const outputTail = command !== undefined && exit !== undefined && exit !== 0 ? failedOutputTail(p, response) : undefined;
   return {
+    ...(outputTail ? { outputTail } : {}),
     ...(response.interrupted === true || p.is_interrupt === true ? { interrupted: true } : {}),
-    ...(patch === undefined && typeof input.command === 'string' && input.command ? { command: input.command } : {}),
+    ...(command !== undefined ? { command } : {}),
+    ...(typeof p.hook_event_name === 'string' && p.hook_event_name ? { hookEvent: p.hook_event_name } : {}),
     ...(exit !== undefined ? { exit } : {}),
     ...(typeof p.session_id === 'string' && p.session_id ? { sessionId: p.session_id } : {}),
     ...(typeof p.cwd === 'string' && p.cwd ? { cwd: p.cwd } : {}),
     ...(typeof p.tool_name === 'string' ? { toolName: p.tool_name } : {}),
     files: files.slice(0, patch !== undefined ? MAX_PATCH_FILES : 1),
     stopHookActive: p.stop_hook_active === true,
+    stopHookActiveKnown: typeof p.stop_hook_active === 'boolean',
     ...(typeof input.prompt === 'string' && input.prompt ? { agentPrompt: input.prompt } : {}),
     ...(typeof input.subagent_type === 'string' && input.subagent_type ? { subagentType: input.subagent_type } : {}),
     ...(typeof p.agent_type === 'string' && p.agent_type ? { agentType: p.agent_type } : {}),
     ...pendingEdit(input),
   };
+}
+
+/** Characters of a failed shell call's output kept (its end, where the failure is printed). */
+const MAX_OUTPUT_TAIL_CHARS = 32_768;
+
+/** The output text of a failed shell call, bounded to its tail; undefined when the payload has none. */
+function failedOutputTail(p: Record<string, unknown>, response: Record<string, unknown>): string | undefined {
+  const texts: string[] = [];
+  if (typeof p.error === 'string') texts.push(p.error);
+  if (typeof p.tool_response === 'string') texts.push(p.tool_response);
+  for (const k of ['stdout', 'stderr', 'output']) if (typeof response[k] === 'string') texts.push(response[k] as string);
+  const text = texts.filter(Boolean).join('\n');
+  if (!text) return undefined;
+  return text.length > MAX_OUTPUT_TAIL_CHARS ? text.slice(text.length - MAX_OUTPUT_TAIL_CHARS) : text;
 }
 
 /** Files of one patch recorded and checked (a larger patch is a bulk change). */
@@ -203,24 +256,6 @@ export function applyPendingEdit(current: string | null, edit: NonNullable<HookP
   return apply(current) ?? (current.includes('\r\n') ? apply(current.replace(/\r\n/g, '\n')) : undefined);
 }
 
-/**
- * A payload path as a root-relative path with forward slashes, or `undefined` when it is outside
- * the repository. The file need not exist yet (a `Write` of a new file).
- */
-export function repoPath(root: string, file: string): string | undefined {
-  // A file not written yet resolves through its nearest existing parent.
-  const real = (p: string): string => {
-    try { return realpathSync(p); } catch {
-      const parent = dirname(p);
-      return parent === p ? p : join(real(parent), basename(p));
-    }
-  };
-  const abs = real(isAbsolute(file) ? file : resolve(root, file));
-  const rel = relative(real(root), abs);
-  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
-  return rel.split(sep).join('/');
-}
-
 /** Keep the most severe items within the budget; the rest are counted. */
 export function renderReceipt(moment: HookMoment, items: HookItem[], budgetChars = BUDGET_CHARS[moment]): string | null {
   return renderShown(moment, items, budgetChars).text;
@@ -234,18 +269,20 @@ function renderShown(moment: HookMoment, items: HookItem[], budgetChars = BUDGET
   const lines: string[] = [];
   let used = header.length;
   let omitted = 0;
+  let omittedOnce = 0;
   const shown: HookItem[] = [];
   for (const it of sorted) {
     // Proof and action are labeled data beside the next action, never an imperative of the hook's own.
-    const labels = [it.next && `next action: ${it.next}`, it.action && `action: ${it.action}`, proofLabel(it)].filter(Boolean);
-    const line = sanitizeForTerminal(`- ${it.text}${labels.length ? ` (${labels.join('; ')})` : ''}${it.id ? ` [f:${it.id}]` : ''}`);
-    if (used + line.length + 1 > budgetChars) { omitted++; continue; }
+    const labels = [it.next && `next action: ${it.next}`, it.fact && `fact: ${it.fact}`, it.action && `action: ${it.action}`, proofLabel(it)].filter(Boolean);
+    const line = sanitizeForTerminal(`- ${it.text}${labels.length ? ` (${labels.join('; ')})` : ''}${it.id && !it.once ? ` [f:${it.id}]` : ''}`);
+    if (used + line.length + 1 > budgetChars) { if (it.once) omittedOnce++; else omitted++; continue; }
     lines.push(line);
     shown.push(it);
     used += line.length + 1;
   }
   if (!lines.length) return { text: null, shown: [] };
   if (omitted) lines.push(`- ${omitted} more fact(s) not shown (budget); they are stated on a later call.`);
+  if (omittedOnce) lines.push(`- ${omittedOnce} first-touch line(s) not shown (budget).`);
   return { text: `${header}\n${lines.join('\n')}`, shown };
 }
 
@@ -290,11 +327,19 @@ function withIdentity(i: HookItem): { identity: string; id: string } {
 
 /** The text of line `line` of a repository path (`prefix` + root-relative), or undefined. */
 async function citedLine(root: string, prefix: string, repoFile: string, line: number): Promise<string | undefined> {
-  if (prefix && !repoFile.startsWith(prefix)) return undefined;
+  // A repository path below the root, or (as checks below a monorepo root give it) a root path.
+  const rootFile = prefix && repoFile.startsWith(prefix) ? repoFile.slice(prefix.length) : repoFile;
   try {
     const { readFileConfined } = await import('../../utils/path-confinement.js');
-    const text = await readFileConfined(root, repoFile.slice(prefix.length), MAX_PENDING_BYTES);
-    return text.split(/\r?\n/)[line - 1];
+    const text = await readFileConfined(root, rootFile, MAX_PENDING_BYTES);
+    const cited = text.split(/\r?\n/)[line - 1];
+    // A line that holds a credential is never a proof: it would print the value. The finding keeps
+    // its source's discriminator instead.
+    if (cited !== undefined) {
+      const { detectSelfIdentifyingSecrets, redactSecretString } = await import('../../core/services/secret-redaction.js');
+      if (detectSelfIdentifyingSecrets(cited).length || redactSecretString(cited) !== cited) return undefined;
+    }
+    return cited;
   } catch {
     return undefined;
   }
@@ -314,6 +359,9 @@ async function beforeEdit(root: string, files: string[], edit?: HookPayload['edi
     key: `generated:${f.file}`,
     code: 'generated-file', subject: f.file, proof: { path: f.file, discriminator: f.kind }, check: 'generated', file: f.file,
     severity: 'warning', action: 'fix' as const,
+    // Followed by editing the source it names (editing the generated file again is not following
+    // it): only a source the text prints that is a file at that path. A lockfile line names none.
+    ...((src => (src.length ? { pushed: { kind: 'generated-file' as const, files: src } } : {}))(namedSources(root, f))),
     text: generatedText(f),
     ...(f.kind !== 'lockfile' ? { next: f.regenerateWith !== 'unknown' ? `regenerate with \`${f.regenerateWith}\`` : 'edit the source and regenerate' } : {}),
   }));
@@ -361,10 +409,19 @@ async function pendingReferences(root: string, file: string, edit: NonNullable<H
     code: `pending:${f.code}`, subject: f.subject,
     proof: { path: f.location?.path ?? path, ...(f.location?.line ? { lineText: lines[f.location.line - 1] ?? '' } : {}) },
   });
+  const pushed = { kind: 'pending-reference' as const, files: [file] };
   return (r?.findings ?? []).slice(0, MAX_PENDING_FACTS).map(f => f.code === 'unresolved-internal-import'
     // The module may be the agent's next write: a pending state, not yet an error.
-    ? { key: `pending:${f.code}:${f.location?.path ?? ''}:${f.subject}`, ...ident(f), action: 'fix' as const, severity: 'warning', text: `Before the write: ${f.message.replace(/, which is not a module in this repository/, ', which does not exist yet')}`, next: 'create that module, or fix the path' }
-    : { key: `pending:${f.code}:${f.location?.path ?? ''}:${f.subject}`, ...ident(f), action: 'fix' as const, severity: f.severity, text: `Before the write: ${f.message}`, ...(f.remediation ? { next: f.remediation } : {}) });
+    ? { key: `pending:${f.code}:${f.location?.path ?? ''}:${f.subject}`, ...ident(f), pushed, action: 'fix' as const, severity: 'warning', text: `Before the write: ${f.message.replace(/, which is not a module in this repository/, ', which does not exist yet')}`, next: 'create that module, or fix the path' }
+    : { key: `pending:${f.code}:${f.location?.path ?? ''}:${f.subject}`, ...ident(f), pushed, action: 'fix' as const, severity: f.severity, text: `Before the write: ${f.message}`, ...(f.remediation ? { next: f.remediation } : {}) });
+}
+
+/** The sources a generated-file line prints that are files at that root-relative path. */
+function namedSources(root: string, f: { kind: string; generatedFrom: string[] | 'unknown'; sourceNotFound?: string[] }): string[] {
+  if (f.kind === 'lockfile' || f.generatedFrom === 'unknown') return [];
+  return f.generatedFrom.filter(s => !f.sourceNotFound?.includes(s) && !isAbsolute(s) && (() => {
+    try { return statSync(join(root, s)).isFile(); } catch { return false; }
+  })());
 }
 
 function generatedText(f: { file: string; kind: string; generatedFrom: string[] | 'unknown'; matched: string }): string {
@@ -386,10 +443,10 @@ async function afterTools(root: string, files: string[], baseline: string | unde
   const live = readLiveLedger(root);
   if ('ledger' in live) {
     for (const c of live.ledger.backgroundChanges) {
-      items.push({ key: `bg:${c.id}@${c.changedAt}`, code: 'background-change', subject: c.id, proof: { path: c.file, discriminator: String(c.changedAt) }, action: 'decide', severity: 'warning', text: `${c.name} (${c.file}) changed since this session read it (another process's edit).` });
+      items.push({ key: `bg:${c.id}@${c.changedAt}`, code: 'background-change', subject: c.id, proof: { path: c.file, discriminator: String(c.changedAt) }, pushed: { kind: 'background-change', files: [c.file], symbols: [{ name: c.name, file: c.file }] }, action: 'decide', severity: 'warning', text: `${c.name} (${c.file}) changed since this session read it (another process's edit).` });
     }
     for (const o of live.ledger.editOscillation) {
-      items.push({ key: `loop:${o.id}#${o.returns}`, code: 'edit-loop', subject: o.id, proof: { path: o.file, discriminator: String(o.returns) }, action: 'decide', severity: 'warning', text: `${o.name} (${o.file}) returned to an earlier version ${o.returns} times this session.` });
+      items.push({ key: `loop:${o.id}#${o.returns}`, code: 'edit-loop', subject: o.id, proof: { path: o.file, discriminator: String(o.returns) }, pushed: { kind: 'edit-loop', files: [o.file], symbols: [{ name: o.name, file: o.file }] }, action: 'decide', severity: 'warning', text: `${o.name} (${o.file}) returned to an earlier version ${o.returns} times this session.` });
     }
   }
   // A peer changed a symbol this worktree's agent declared it reads or was served (changes:
@@ -401,7 +458,7 @@ async function afterTools(root: string, files: string[], baseline: string | unde
       items.push({
         key: `peer:${n.peer.actorId}:${n.repoPath}#${n.symbol}`,
         code: 'peer-change', subject: `${n.peer.actorId}:${n.repoPath}#${n.symbol}`,
-        proof: { path: n.file, discriminator: n.at }, action: 'decide', severity: 'warning',
+        proof: { path: n.file, discriminator: n.at }, pushed: { kind: 'peer-change', files: [n.file], symbols: [{ name: n.symbol, file: n.file }] }, action: 'decide', severity: 'warning',
         // Board fields are peer-written: screened before they reach the agent.
         text: sanitizeForTerminal(`Peer ${t(n.peer.actorId)} (${t(n.peer.branch || 'detached')} in ${t(n.peer.worktree)}) changed ${t(n.symbol)} (${t(n.file)}), which ${n.via === 'served' ? 'was served in this worktree' : 'an agent in this worktree declared reading'} at ${t(n.at).slice(11, 16)} UTC.`),
         next: `re-read ${t(n.symbol)} before relying on it`,
@@ -422,7 +479,8 @@ async function afterTools(root: string, files: string[], baseline: string | unde
   const changed = repoFiles.map(path => ({ path, status: 'modified' as const, additions: 0, deletions: 0, ...classifyFile(path) }));
   const { checkPhantomReferences } = await import('../../core/services/phantom-references.js');
   const phantom = await checkPhantomReferences(root, baseline, changed).catch(() => undefined);
-  if (phantom) ran.add('phantom');
+  // A run that skipped part of the files (a cap, path aliases) proves nothing about them.
+  if (phantom && !phantom.incomplete?.length) ran.add('phantom');
   const rel = (p?: string) => (p && p.startsWith(prefix) ? p.slice(prefix.length) : p);
   for (const f of phantom?.findings ?? []) {
     // Identity: the cited line's text, not its number (the source's discriminator carries the number).
@@ -430,6 +488,7 @@ async function afterTools(root: string, files: string[], baseline: string | unde
     items.push({
       key: `${f.code}:${f.location?.path ?? ''}:${f.subject}`, code: f.code, subject: f.subject, check: 'phantom', file: rel(f.location?.path),
       proof: lineText !== undefined ? { path: f.location!.path, lineText } : { path: f.location?.path, discriminator: f.discriminator },
+      ...(rel(f.location?.path) ? { pushed: { kind: 'phantom-reference' as const, files: [rel(f.location?.path)!] } } : {}),
       action: 'fix', severity: f.severity, text: f.message, ...(f.remediation ? { next: f.remediation } : {}),
     });
   }
@@ -439,16 +498,15 @@ async function afterTools(root: string, files: string[], baseline: string | unde
   // differ on Windows: forward slashes, a long name for an 8.3 one).
   const top = resolve(root, ...prefix.split('/').filter(Boolean).map(() => '..'));
   const weak = top ? await checkWeakening({ root: top, baseRef: baseline, files: repoFiles }).catch(() => undefined) : undefined;
-  if (weak) ran.add('weakening');
+  if (weak && !weak.incomplete?.length) ran.add('weakening');
   // Check-weakening discriminators are text-based (the added ignore line, the step), not line numbers.
-  for (const f of weak?.findings ?? []) items.push({ key: `${f.code}:${f.subject}:${f.discriminator ?? ''}`, code: f.code, subject: f.subject, proof: { path: f.location?.path, discriminator: f.discriminator }, check: 'weakening', file: rel(f.location?.path), action: 'decide', severity: f.severity, text: f.message });
+  for (const f of weak?.findings ?? []) {
+    const file = rel(f.location?.path);
+    items.push({ key: `${f.code}:${f.subject}:${f.discriminator ?? ''}`, code: f.code, subject: f.subject, proof: { path: f.location?.path, discriminator: f.discriminator }, check: 'weakening', file, ...(file ? { pushed: { kind: 'check-weakening' as const, files: [file] } } : {}), action: 'decide', severity: f.severity, text: f.message });
+  }
   return items;
 }
 
-/**
- * `before-stop`: the `verify_change` receipt. Blocks only when `enforcement.policy` makes one of its
- * findings blocking, and never twice in a row (`stop_hook_active`).
- */
 /**
  * The symbols this session edited after its last observed test run, and the tests that reach them
  * (change: add-session-ledger-runs-contracts-tokens). OpenLore runs no test.
@@ -484,6 +542,7 @@ async function testRunItem(root: string, sessionId: string | undefined): Promise
   if (r.undetermined?.length) parts.push(`${r.undetermined.slice(0, 5).join(', ')} (which symbols is not determined)`);
   // Only names the index knows exactly: a fuzzy name would seed tests for other symbols.
   let testText: string;
+  let testFiles: string[] = [];
   try {
     const { readCachedContext } = await import('../../core/services/mcp-handlers/utils.js');
     const ctx = await readCachedContext(root);
@@ -498,6 +557,8 @@ async function testRunItem(root: string, sessionId: string | undefined): Promise
       if (sel.error || !sel.selectedTests) testText = ` Tests that reach them are not computed (${sel.error ?? 'no result'}).`;
       else {
         const tests = [...new Set(sel.selectedTests.map(t => `${t.file} › ${t.test}`))];
+        // The test files the printed line names: a later command that runs one follows it.
+        testFiles = [...new Set(sel.selectedTests.filter(t => tests.slice(0, 6).includes(`${t.file} › ${t.test}`)).map(t => t.file))];
         testText = tests.length
           ? ` Tests that reach them: ${tests.slice(0, 6).join(', ')}${tests.length > 6 ? ` and ${tests.length - 6} more` : ''}.`
           : ' No indexed test reaches them.';
@@ -511,6 +572,7 @@ async function testRunItem(root: string, sessionId: string | undefined): Promise
   return {
     key: `test-runs:after:${run.at}:${createHash('sha256').update(keyBase).digest('hex').slice(0, 12)}`,
     code: 'test-runs', subject: 'edited-after-run', proof: { discriminator: `${run.at}:${createHash('sha256').update(keyBase).digest('hex')}` }, action: 'fix',
+    ...(testFiles.length ? { pushed: { kind: 'test-runs' as const, tests: testFiles } } : {}),
     severity: 'warning',
     text: sanitizeForTerminal(`Edited after the last test run (${runText}): ${parts.join('; ')}.${testText}${r.interruptedSince ? ` ${r.interruptedSince} later run(s) were interrupted.` : ''} ${shellNote}`),
     next: 'rerun the tests that reach these edits',
@@ -537,56 +599,14 @@ export async function certificateSlice(run: () => Promise<HookItem[]>, ms = CERT
   }
 }
 
-/** The files whose exports the public-surface certificate classifies. */
-export const PUBLIC_SURFACE_FILE = /\.(?:tsx?|jsx?|py)$/i;
-/** The files the service-contract reader may accept (OpenAPI, protobuf, GraphQL). */
-export const CONTRACT_FILE = /(?:\.(?:ya?ml|json|proto|graphqls?|gql)|(?:^|\/)\.graphqlconfig)$/i;
-
-function consumersText(consumers: Array<{ file: string }> | undefined): string {
-  const files = [...new Set((consumers ?? []).map(c => c.file))];
-  if (!files.length) return 'no consumer in this repository; consumers outside it are not assessed';
-  return `used by ${files.slice(0, 3).join(', ')}${files.length > 3 ? ` and ${files.length - 3} more file(s)` : ''}`;
-}
-
 /**
- * The before-stop certificates (design section 3): the public-surface, service-contract and
- * change-impact certificates, each started only when the session diff can give it something to
- * find, each limited by {@link certificateSlice}. Base ref = the session baseline.
+ * The before-stop certificates (design section 3) beside verify_change: the change-impact
+ * certificate, started only when surfaces are declared, limited by {@link certificateSlice}. Base
+ * ref = the session baseline. The public-surface and service-contract verdicts are part of the
+ * verify_change receipt (change: add-verification-feedback-loop).
  */
 async function certificateItems(root: string, baseRef: string): Promise<HookItem[][]> {
-  const { getChangedFiles } = await import('../../core/drift/git-diff.js');
-  const changed = (await getChangedFiles({ rootPath: root, baseRef, includeUnstaged: true })).files.map(f => f.path);
   const slices: Array<Promise<HookItem[]>> = [];
-  if (changed.some(f => PUBLIC_SURFACE_FILE.test(f))) {
-    slices.push(certificateSlice(async () => {
-      const { handleCertifyPublicSurface } = await import('../../core/services/mcp-handlers/public-surface.js');
-      const r = await handleCertifyPublicSurface({ directory: root, baseRef }) as {
-        breaking?: Array<{ class: string; name: string; file: string; changeKind: string; ruleCodes: string[]; consumers?: Array<{ file: string }> }>;
-      };
-      return (r.breaking ?? []).filter(b => b.class === 'breaking').map(b => ({
-        key: `public-surface:${b.file}::${b.name}`, code: b.ruleCodes[0] ?? 'export-removed', subject: `${b.file}::${b.name}`,
-        check: 'public_surface', file: b.file, severity: 'error', action: 'decide' as const,
-        proof: { path: b.file, discriminator: `${b.changeKind}:${b.ruleCodes.join(',')}` },
-        text: sanitizeForTerminal(`exported ${b.name} (${b.file}) ${b.changeKind.replace(/-/g, ' ')}: breaks ${b.ruleCodes.join(', ')}; ${consumersText(b.consumers)}`),
-        next: 'update the consumers or keep the export compatible',
-      }));
-    }));
-  }
-  if (changed.some(f => CONTRACT_FILE.test(f))) {
-    slices.push(certificateSlice(async () => {
-      const { handleCertifyServiceContract } = await import('../../core/services/mcp-handlers/service-contract.js');
-      const r = await handleCertifyServiceContract({ directory: root, baseRef }) as {
-        findings?: Array<{ code: string; severity: string; subject: string; discriminator?: string; message: string; location?: { path: string } }>;
-      };
-      return (r.findings ?? []).filter(f => f.code === 'contract-breaking').map(f => ({
-        key: `service-contract:${f.subject}:${f.discriminator ?? ''}`, code: f.code, subject: f.subject,
-        check: 'service_contract', file: f.location?.path, severity: f.severity === 'error' ? 'error' : 'warning', action: 'decide' as const,
-        proof: { path: f.location?.path, discriminator: f.discriminator },
-        text: sanitizeForTerminal(`${f.subject}: ${f.message}`),
-        next: 'update the callers or keep the contract compatible',
-      }));
-    }));
-  }
   const { readOpenLoreConfig } = await import('../../core/services/config-manager.js');
   const config = await readOpenLoreConfig(root).catch(() => null);
   if (config?.impactCertificate?.surfaces?.length) {
@@ -610,64 +630,150 @@ async function certificateItems(root: string, baseRef: string): Promise<HookItem
   return Promise.all(slices);
 }
 
-const VERIFY_CHANGE_ACTION: Record<string, HookAction> = { blast_radius: 'decide', check_weakening: 'decide' };
+/** What the agent does with each verify_change check's items; any other check's is a fix. */
+const VERIFY_CHANGE_ACTION: Record<string, HookAction> = {
+  blast_radius: 'decide', check_weakening: 'decide', public_surface: 'decide', check_spec_drift: 'decide',
+  // ADR-0038 item 5: only a human can accept these.
+  secret_added: 'raise',
+};
+/** Finding codes only a human can accept (the ADR-0038 raise list): a broken service contract. */
+const RAISE_CODES = new Set(['contract-breaking', 'secret-added']);
 
-async function beforeStop(root: string, baseline: string | undefined, sessionId?: string): Promise<{ items: HookItem[]; block?: string }> {
+/**
+ * The verify_change checks whose items the after-edit hook also states, under the check name it
+ * records (so one problem keeps one identity and one outcome; change: hook-reliability, task 7.2).
+ */
+const SAME_FINDING: Record<string, string> = { phantom_references: 'phantom', check_weakening: 'weakening', test_evidence: 'test-evidence', generated_file_guard: 'generated' };
+/** The checks whose finding line is a line the diff added (so the working tree holds it). */
+const CITES_ADDED_LINE = new Set(['phantom_references']);
+const PUSHED_KIND: Record<string, PushedKind> = {
+  phantom_references: 'phantom-reference', check_weakening: 'check-weakening', test_evidence: 'test-evidence',
+  public_surface: 'public-surface', service_contract: 'service-contract',
+};
+
+/** A stop's items, the policy block when there is one, and the checks that ran to completion. */
+interface StopResult { items: HookItem[]; block?: string; settled?: Set<string>; off?: Set<string>; unread?: Set<string> }
+
+/** Time kept back from the before-stop limit for the record, the render, and the write. */
+const STOP_MARGIN_MS = 4_000;
+
+async function beforeStop(root: string, baseline: string | undefined, sessionId?: string, deadline?: number): Promise<StopResult> {
   const runItem = await testRunItem(root, sessionId).catch(() => undefined);
   const { handleVerifyChange } = await import('../../core/services/mcp-handlers/verify-change.js');
   // The certificates start with verify_change and run beside it; a failure there costs only them.
   const certificates = certificateItems(root, baseline ?? 'HEAD').catch(() => [] as HookItem[][]);
-  const r = await handleVerifyChange({ directory: root, ...(baseline ? { baseRef: baseline } : {}) }) as {
+  // Every check folded in after blast_radius answers before the hook's own limit, or is incomplete:
+  // past the limit the hook prints nothing, and the whole hand-back would be lost.
+  const r = await handleVerifyChange({ directory: root, ...(baseline ? { baseRef: baseline } : {}), ...(deadline ? { deadline: deadline - STOP_MARGIN_MS } : {}) }) as {
     error?: string;
-    items?: Array<{ subject: string; check: string; severity: string; nextAction: string }>;
+    items?: Array<{ subject: string; check: string; severity: string; nextAction: string; finding?: { code: string; subject: string; discriminator?: string; location?: { path: string; line?: number } }; consumers?: string[]; env?: { name: string; files: string[] } }>;
     findings?: Array<{ code: string; subject: string; message: string; enforcementClass?: string; remediation?: string; discriminator?: string; location?: { path: string; line?: number } }>;
     gated?: boolean;
+    checksIncomplete?: string[];
+    codesOff?: string[];
+    notAssessedFiles?: string[];
+    truncated?: { omitted: number };
   };
   const certified = (await certificates).flat();
   if (r.error) return { items: [...certified, ...(runItem ? [runItem] : [])] };
-  // A receipt item built from a phantom-reference or check-weakening finding gets that finding's
-  // identity, the same one the after-edit hook gave it: one problem is one finding, so its outcome
-  // (fixed, decided, open) is counted once (change: hook-reliability, task 7.2).
   const prefix = await repoPrefix(root).catch(() => '');
   const rel = (p?: string) => (p && p.startsWith(prefix) ? p.slice(prefix.length) : p);
-  const sameFinding: Record<string, string> = { phantom_references: 'phantom', check_weakening: 'weakening', test_evidence: 'test-evidence' };
   const items: HookItem[] = [];
   for (const i of r.items ?? []) {
     // The verify_change receipt is the proof of its own items; a trade-off (who else this reaches)
     // is the agent's to weigh, everything else is repaired in its diff.
     const item: HookItem = {
-      key: `${i.check}:${i.subject}`, code: i.check, subject: i.subject, severity: i.severity, text: `${i.subject} [${i.check}]`, next: i.nextAction,
-      proof: { discriminator: `verify_change:${i.check}` }, action: VERIFY_CHANGE_ACTION[i.check] ?? 'fix',
+      key: `${i.check}:${i.subject}`, code: i.check, subject: i.subject, severity: i.severity, text: `${i.subject} [${i.check}]`, fact: i.nextAction,
+      proof: { discriminator: `verify_change:${i.check}` }, action: VERIFY_CHANGE_ACTION[i.check] ?? 'fix', check: i.check,
     };
-    const check = sameFinding[i.check];
-    const f = check ? (r.findings ?? []).find(x => x.message === i.subject) : undefined;
-    if (check && f) {
-      const lineText = check === 'phantom' && f.location?.line ? await citedLine(root, prefix, f.location.path, f.location.line) : undefined;
+    // An item that states a registered finding takes that finding's identity, the same one the
+    // after-edit hook gave it: one problem is one finding, so its outcome is counted once.
+    const f = i.finding;
+    // A still-set env key is exact (file and line of each site); it is identified by its name alone,
+    // so removing one of its sites leaves it the same finding until no site sets it.
+    if (i.check === 'env_declarations' && i.env) {
+      Object.assign(item, { subject: `env ${i.env.name}`, proof: { discriminator: `env:${i.env.name}` }, handBack: true as const });
+    }
+    if (f) {
+      const check = SAME_FINDING[i.check] ?? i.check;
+      // A finding located on a line the diff added (an import, a request body) is identified by the
+      // text of that line, not its number, so lines added above it do not make it new; the
+      // after-edit hook identifies a phantom reference the same way. Every other finding keeps its
+      // source's discriminator, exactly as the after-edit hook does: a removed test or operation
+      // cites a BASE line, which the working tree does not hold, and a credential's line is never
+      // read back (its discriminator holds a hash of the line).
+      const lineText = f.location?.line && CITES_ADDED_LINE.has(i.check) ? await citedLine(root, prefix, f.location.path, f.location.line) : undefined;
+      // A request body is identified by what it lacks for which operation (an edit of the call line
+      // that leaves it lacking is the same finding), not by the line's text.
+      if (i.check === 'contract_payload') {
+        Object.assign(item, { code: f.code, subject: f.location?.path ?? f.subject, check: i.check, file: rel(f.location?.path), handBack: true as const,
+          proof: { path: f.location?.path, discriminator: `${f.discriminator ?? ''}|${i.subject.replace(/^\S+:\d+ /, '').replace(/:\d+\)/g, ')')}` } });
+        items.push(item);
+        continue;
+      }
+      const file = rel(f.location?.path);
+      // An unproven export is not a break, so it stays the user's line.
+      if (f.code !== 'signature-unprovable') item.handBack = true;
+      const kind = PUSHED_KIND[i.check];
+      // A file a public-surface line names: the export's own, then its consumers (at most three).
+      const named = [...(file ? [file] : []), ...(i.consumers ?? []).slice(0, 3)];
+      // A generated file edited by hand is the after-edit hook's `generated-file` finding.
+      const sameCode = i.check === 'generated_file_guard' ? 'generated-file' : f.code;
       Object.assign(item, {
-        code: f.code, subject: f.subject, check, file: rel(f.location?.path),
+        // `file:12` subjects drop the number when the cited line stands for it.
+        code: sameCode, subject: lineText !== undefined && f.subject === `${f.location!.path}:${f.location!.line}` ? f.location!.path : f.subject, check, file,
+        ...(kind && named.length ? { pushed: { kind, files: named, ...(i.check === 'public_surface' && file ? { symbols: [{ name: f.subject.slice(f.subject.lastIndexOf('::') + 2), file }] } : {}) } } : {}),
+        ...(RAISE_CODES.has(f.code) ? { action: 'raise' as const } : {}),
+        // An export this repository's own code still uses breaks in the agent's diff: a fix.
+        ...(i.check === 'public_surface' && (i.consumers?.length ?? 0) > 0 ? { action: 'fix' as const } : {}),
         // A finding that carries no location or discriminator keeps the receipt as its proof.
         proof: lineText !== undefined ? { path: f.location!.path, lineText }
+          : i.check === 'generated_file_guard' ? { path: f.subject, discriminator: f.discriminator }
           : f.location?.path || f.discriminator ? { path: f.location?.path, discriminator: f.discriminator } : item.proof,
       });
     }
     items.push(item);
   }
-  // One problem is one line: a certificate item verify_change already names (the same removed or
-  // re-signed symbol in the same file) is dropped.
-  const named = new Set(items.map(i => i.text));
-  for (const c of certified) {
-    const [file, name] = c.check === 'public_surface' && c.subject ? [c.subject.slice(0, c.subject.lastIndexOf('::')), c.subject.slice(c.subject.lastIndexOf('::') + 2)] : [];
-    if (name && [`removed ${name} (${file}) [structural_diff]`, `signature changed: ${name} (${file}) [structural_diff]`].some(t => named.has(t))) continue;
-    items.push(c);
-  }
+  items.push(...certified);
   if (runItem) items.push(runItem);
+  // A check that ran to completion over a receipt that was not cut proves its absent findings fixed.
+  const settled = r.truncated?.omitted ? new Set<string>() : new Set(
+    ['structural_diff', 'check_weakening', 'generated_file_guard', 'phantom_references', 'contract_payload', 'public_surface', 'service_contract',
+      'architecture', 'secret_added', 'import_cycles', 'test_evidence', 'check_spec_drift', 'env_declarations']
+      .filter(c => !(r.checksIncomplete ?? []).includes(c)).map(c => SAME_FINDING[c] ?? c),
+  );
+  const off = new Set(r.codesOff ?? []);
+  const unread = new Set((r.notAssessedFiles ?? []).map(p => rel(p) ?? p));
+  // What did not fully run is said, once per set in a session: a check cut by the time limit or a
+  // cap reads as silence otherwise. A disclosure: no action, never handed back.
+  const incompleteChecks = [...new Set(r.checksIncomplete ?? [])].sort();
+  if (incompleteChecks.length) {
+    items.push({
+      key: `incomplete:${incompleteChecks.join(',')}`, code: 'notice', subject: `incomplete:${incompleteChecks.join(',')}`, severity: 'info',
+      proof: { discriminator: incompleteChecks.join(',') },
+      text: `Not fully assessed at this stop (failed, out of time, capped, or a file skipped), so their silence is not a clean result: ${incompleteChecks.join(', ')}.`,
+    });
+  }
   const blocking = (r.findings ?? []).filter(f => f.enforcementClass === 'blocking');
-  if (!r.gated || !blocking.length) return { items };
+  if (!r.gated || !blocking.length) return { items, settled, off, unread };
   const reason = [
     `[openlore before-stop] ${blocking.length} finding(s) are blocking under this repository's enforcement.policy:`,
     ...blocking.map(f => `- ${f.code}: ${f.message}${f.remediation ? ` (next action: ${f.remediation})` : ''}`),
   ].join('\n');
-  return { items, block: reason };
+  return { items, block: reason, settled, off, unread };
+}
+
+/** How a hand-back is read: what each action means, and that it holds the stop once. */
+export const HAND_BACK_NOTE = 'These findings were not handed back before in this session. action fix: the repair is in this diff. action decide: a trade-off; a decision that cites the [f:id] records it (`openlore decisions record`). action raise: only a human can accept it, so it belongs in the final message or the pull-request body. This holds the stop once; it is not enforcement.';
+
+/**
+ * The items a stop hands back to the agent (design.md): an exact, registered finding (or a
+ * still-set env key) with an action, not handed back before in this session (or fixed since and
+ * back). The risk summary, removed or re-signed functions whose callers the receipt does not check,
+ * spec drift, the test-run line, the impact certificate, and disclosures stay the user's line.
+ */
+export function handBackItems<T extends HookItem & { identity: string }>(session: SessionRecord, items: readonly T[]): T[] {
+  return items.filter(i => i.handBack && !i.once && i.action && i.severity !== 'info' && !wasHandedBack(session, i.identity));
 }
 
 /**
@@ -702,18 +808,22 @@ async function subagentStart(root: string, payload: HookPayload, timeoutMs: numb
  * `after-compact`: the handoff briefing, so the agent resumes from the computed state of its change
  * rather than the compaction summary alone. Stated after every compaction (not deduplicated).
  */
-async function afterCompact(root: string, timeoutMs: number, report: HookRunReport): Promise<HookRunResult> {
+async function afterCompact(root: string, timeoutMs: number, report: HookRunReport, lines: Array<PushedRefs & { kind: PushedKind }> = []): Promise<HookRunResult> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<'timeout'>(r => { timer = setTimeout(() => r('timeout'), timeoutMs); timer.unref?.(); });
   try {
     const work = withLoggerOptions({ quiet: true }, async () => {
-      const { handleGetHandoffBriefing, renderHandoff } = await import('../../core/services/mcp-handlers/handoff.js');
-      return renderHandoff(await handleGetHandoffBriefing({ directory: root }), { boundaries: 'summary' });
+      const handoff = await import('../../core/services/mcp-handlers/handoff.js');
+      const b = await handoff.handleGetHandoffBriefing({ directory: root });
+      return { text: handoff.renderHandoff(b, { boundaries: 'summary' }), b, handoff };
     });
-    const text = await Promise.race([work, timeout]);
-    if (text === 'timeout') report.outcome = 'overrun';
-    if (text === 'timeout' || !text) return { stdout: '', exitCode: 0 };
-    return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text.slice(0, BUDGET_CHARS['after-compact']).replace(/[\uD800-\uDBFF]$/, '') } }), exitCode: 0 };
+    const done = await Promise.race([work, timeout]);
+    if (done === 'timeout') report.outcome = 'overrun';
+    if (done === 'timeout' || !done.text) return { stdout: '', exitCode: 0 };
+    const text = done.text.slice(0, BUDGET_CHARS['after-compact']).replace(/[\uD800-\uDBFF]$/, '');
+    // The record is best-effort: it never costs the agent its briefing.
+    try { lines.push(...done.handoff.handoffPushed(done.b, text)); } catch { /* not recorded */ }
+    return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } }), exitCode: 0 };
   } catch (error) {
     report.outcome = 'error';
     report.reason = errorReason(error);
@@ -731,14 +841,153 @@ function injectionOff(root: string): boolean {
   } catch { return false; }
 }
 
-/** Whether `hooks.<moment>` is turned off in `.openlore/config.json` (an unreadable config is "on"). */
-function momentDisabled(root: string, moment: HookMoment): boolean {
-  try {
-    const cfg = JSON.parse(readFileSync(join(root, OPENLORE_DIR, 'config.json'), 'utf-8')) as { hooks?: Record<string, unknown> };
-    return cfg?.hooks?.[moment] === false;
-  } catch {
-    return false;
+/** Time for the first-touch briefing inside the before-edit moment's limit (beside the pending check). */
+const BRIEFING_MS = 2_000;
+/** Time the before-edit moment keeps after its briefing, for the receipt and the record. */
+const BRIEFING_MARGIN_MS = 500;
+/** Less time left than this, and the before-edit briefing is not started (it is tried at a later touch). */
+const MIN_BRIEFING_MS = 300;
+
+/**
+ * The first-touch briefing of `file` as receipt items (change: add-first-touch-file-briefing). A
+ * symbol an OpenLore tool served in this worktree since the session started is left out.
+ */
+async function briefingItems(root: string, file: string, moment: 'after-read' | 'before-edit', session: SessionRecord, only?: 'tests'): Promise<HookItem[] | undefined> {
+  const started = session.startedAt ? Date.parse(session.startedAt) : NaN;
+  let served: Array<{ name: string; file: string; start?: number; end?: number }> = [];
+  if (Number.isFinite(started)) {
+    try {
+      const { recentServedFunctions } = await import('../../core/services/lease-tokens.js');
+      served = await recentServedFunctions(root, Math.max(0, Date.now() - started));
+    } catch { /* no served set: nothing is left out */ }
   }
+  const { renderFileBriefing } = await import('../../core/services/file-briefing.js');
+  const lines = await renderFileBriefing(root, file, moment, { served, ...(only ? { only } : {}) });
+  // Undefined: the index could not be read now (none yet, not ready): the file is tried again later.
+  return lines?.map(l => ({
+    key: `first-touch:${l.kind}:${file}`, code: `first-touch-${l.kind}`, subject: file,
+    proof: { discriminator: `first-touch:${l.kind}` }, severity: 'info', text: l.text, once: true as const,
+    ...(l.pushed ? { pushed: l.pushed } : {}),
+  }));
+}
+
+/**
+ * `after-read`: the first read of a file this session gets its briefing; a repeat read gets nothing.
+ * Either way the read first follows the pushed lines that name the file (task 2.5).
+ */
+async function afterRead(root: string, sessionId: string | undefined, files: readonly string[], timeoutMs: number, report: HookRunReport, startedAt: number): Promise<HookRunResult> {
+  const silent: HookRunResult = { stdout: '', exitCode: 0 };
+  // Once per session: without a session id there is no record to keep it once.
+  if (!sessionId || files.length !== 1) return silent;
+  const file = files[0];
+  const session = readSession(root, sessionId);
+  // Only lines pushed before this read began: a sibling read's briefing in the same batch was not seen.
+  const used = session.pushed ? markUsed(session, { kind: 'read', files: [file], before: startedAt }) : 0;
+  if (wasBriefed(session, file) || momentDisabled(root, 'after-read')) {
+    if (used) await writeSession(root, sessionId, session);
+    return silent;
+  }
+  // One of several parallel reads of the file (a batch reading it in chunks) states the briefing:
+  // the one that holds the claim. A read that finds a live claim, or (once it holds the claim) finds
+  // the file briefed by a sibling that finished first, says nothing.
+  const release = claimFirstTouch(root, sessionId, file);
+  if (!release || wasBriefed(readSession(root, sessionId), file)) {
+    release?.();
+    if (used) await writeSession(root, sessionId, session);
+    return silent;
+  }
+  try {
+    session.startedAt ??= new Date().toISOString();
+    const items = await withinMs<HookItem[] | undefined | 'timeout'>(withLoggerOptions({ quiet: true }, () => briefingItems(root, file, 'after-read', session)).catch((e: unknown) => {
+      report.outcome = 'error';
+      report.reason = errorReason(e);
+      return undefined;
+    }), timeoutMs, 'timeout' as const);
+    // Briefed once, shown or not: a briefing that did not finish is not tried on every later read.
+    // One that could not read the index (none yet, not ready, an error) is tried at the next read.
+    if (items !== undefined) markBriefed(session, file);
+    // A briefing that said the file is stale has said all an edit would: its tests are not assessed.
+    if (Array.isArray(items) && items.some(i => i.code === 'first-touch-stale')) markBriefed(session, file, 'tests');
+    if (items === 'timeout') report.outcome = 'overrun';
+    const { text, shown } = items === 'timeout' || items === undefined ? { text: null, shown: [] } : renderShown('after-read', items.filter(hasProof));
+    // Briefing lines are facts, not findings: the run reports no finding shown.
+    if (text) recordPushed(session, 'after-read', shown, files);
+    await writeSession(root, sessionId, session);
+    return text ? { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: HOOK_EVENT['after-read'], additionalContext: text } }), exitCode: 0 } : silent;
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Mark the session's pushed lines whose symbol an OpenLore tool served after the line was pushed
+ * (the session ledger's served set, as its lease tokens record it). Returns how many it marked.
+ */
+async function markServedUse(root: string, session: SessionRecord): Promise<number> {
+  const oldest = oldestUnusedSymbolLine(session);
+  if (oldest === undefined) return 0;
+  try {
+    const { recentServedFunctions } = await import('../../core/services/lease-tokens.js');
+    const served = await recentServedFunctions(root, Math.max(0, Date.now() - oldest));
+    return served.length ? markUsed(session, { kind: 'tool', served }) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** `p`, or `fallback` once `ms` pass. */
+async function withinMs<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<T>(r => { timer = setTimeout(() => r(fallback), ms); timer.unref?.(); });
+  try { return await Promise.race([p, limit]); } finally { if (timer) clearTimeout(timer); }
+}
+
+/**
+ * Record the printed lines that name something (change: add-pushed-evidence-yield). A before-edit
+ * line that names a file of the pending edit waits for that edit: it does not follow the line.
+ */
+function recordPushed(session: SessionRecord, moment: HookMoment, shown: readonly HookItem[], files: readonly string[]): void {
+  for (const i of shown) {
+    if (!i.pushed) continue;
+    const line = markPushed(session, moment, i.pushed.kind, i.pushed);
+    if (line && moment === 'before-edit' && line.files.some(f => files.includes(f))) armWait(line);
+  }
+}
+
+/**
+ * The log-origin items for printed text (change: add-log-anchor-conclusions): per printed line that
+ * matches a message template, its emitting call site, re-checked on disk. One origin, or up to three
+ * tied ones with the tie named; a larger tie states nothing. The prompt-submitted moment states the
+ * same {@link originStatements} with the same identity, so one origin is stated once per session.
+ */
+async function logOriginItems(root: string, text: string): Promise<HookItem[]> {
+  const { originStatements } = await import('../../core/services/log-origin.js');
+  return (await originStatements(root, text)).map(o => ({
+    key: `log-origin:${o.subject}`, code: 'log-origin', subject: o.subject, proof: o.proof,
+    severity: 'info', text: o.text, pushed: { kind: 'log-origin' as const, files: o.files },
+  }));
+}
+
+/** `after-tools` for a failed shell command: the emitters of the log lines it printed, once per session. */
+async function failedCommandOrigins(root: string, payload: HookPayload, timeoutMs: number, report: HookRunReport): Promise<HookRunResult> {
+  const silent: HookRunResult = { stdout: '', exitCode: 0 };
+  const items = await withinMs<HookItem[] | 'timeout'>(withLoggerOptions({ quiet: true }, () => logOriginItems(root, payload.outputTail!)).catch(() => []), timeoutMs, 'timeout');
+  if (items === 'timeout') { report.outcome = 'overrun'; return silent; }
+  if (!items.length) return silent;
+  const session = readSession(root, payload.sessionId);
+  const fresh = items.filter(hasProof).map(i => ({ ...i, ...withIdentity(i) })).filter(i => !wasShown(session, i.identity, 'agent'));
+  const { text, shown } = renderShown('after-tools', fresh);
+  if (!text) return silent;
+  report.shown = shown.length;
+  for (const i of shown as Array<HookItem & { identity: string }>) {
+    session.keys.add(i.key);
+    markShown(session, i.identity, { code: i.code ?? i.key, subject: i.subject ?? '' }, 'after-tools', 'agent');
+  }
+  recordPushed(session, 'after-tools', shown, []);
+  await writeSession(root, payload.sessionId, session);
+  // The event's own name: a failed Claude Code shell call is a PostToolUseFailure.
+  const hookEventName = payload.hookEvent === 'PostToolUseFailure' ? 'PostToolUseFailure' : HOOK_EVENT['after-tools'];
+  return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: text } }), exitCode: 0 };
 }
 
 export interface HookRunResult { stdout: string; exitCode: 0 }
@@ -759,7 +1008,13 @@ export interface HookRunReport { root?: string; outcome: HookOutcome; shown: num
  */
 export async function runHook(
   moment: HookMoment, raw: string,
-  opts: { cwd?: string; timeoutMs?: number; userScope?: boolean; onRun?: (report: HookRunReport) => void } = {},
+  opts: {
+    cwd?: string; timeoutMs?: number; userScope?: boolean; onRun?: (report: HookRunReport) => void;
+    /** The harness that runs the hook (`--harness`); the first-touch briefing is Claude Code's only. */
+    harness?: string;
+    /** When this hook's event began (the CLI: its process start); a read follows only lines pushed before it. */
+    startedAt?: number;
+  } = {},
 ): Promise<HookRunResult> {
   const report: HookRunReport = { outcome: 'ok', shown: 0 };
   // The last line of the fail-open contract: a check module that does not load, or a throw on any
@@ -776,7 +1031,7 @@ export async function runHook(
   }
 }
 
-async function runHookUnscreened(moment: HookMoment, raw: string, opts: { cwd?: string; timeoutMs?: number; userScope?: boolean }, report: HookRunReport): Promise<HookRunResult> {
+async function runHookUnscreened(moment: HookMoment, raw: string, opts: { cwd?: string; timeoutMs?: number; userScope?: boolean; harness?: string; startedAt?: number }, report: HookRunReport): Promise<HookRunResult> {
   const silent: HookRunResult = { stdout: '', exitCode: 0 };
   const payload = parseHookPayload(raw);
   // The OpenLore root: the nearest directory at or above the session's working directory (the agent
@@ -793,8 +1048,34 @@ async function runHookUnscreened(moment: HookMoment, raw: string, opts: { cwd?: 
   }
   report.root = root;
   if (momentDisabled(root, moment)) return silent;
-  if (moment === 'before-stop' && payload.stopHookActive) return silent;
-  if (moment === 'after-compact') return afterCompact(root, opts.timeoutMs ?? TIMEOUT_MS[moment], report);
+  // The stop the hand-back held: never held again, and its lines were given with the hold. A harness
+  // that does not say (`stop_hook_active` absent) is taken at its word only through the record: the
+  // stop right after a held one is the held one's retry.
+  if (moment === 'before-stop') {
+    if (payload.stopHookActive) return silent;
+    if (!payload.stopHookActiveKnown && payload.sessionId) {
+      const rec = readSession(root, payload.sessionId);
+      if (rec.lastStop === 'held') { rec.lastStop = 'free'; rec.lastStopSet = true; await writeSession(root, payload.sessionId, rec); return silent; }
+    }
+  }
+  if (moment === 'after-compact') {
+    // A compaction drops the slim digest and the silence contract from the agent's context: the
+    // next prompt states them again (change: adopt-agent-context-interop). Best-effort.
+    if (payload.sessionId) {
+      const session = readSession(root, payload.sessionId);
+      markFixed(session, 'slim-digest', [ARTIFACT_SLIM_DIGEST], new Set());
+      for (const f of Object.values(session.findings)) if (f.code === 'notice' && f.subject === 'silence-contract') f.state = 'fixed';
+      await writeSession(root, payload.sessionId, session);
+    }
+    const lines: Array<PushedRefs & { kind: PushedKind }> = [];
+    const r = await afterCompact(root, opts.timeoutMs ?? TIMEOUT_MS[moment], report, lines);
+    if (r.stdout && payload.sessionId && lines.length) {
+      const session = readSession(root, payload.sessionId);
+      for (const l of lines) markPushed(session, moment, l.kind, l);
+      await writeSession(root, payload.sessionId, session);
+    }
+    return r;
+  }
   if (moment === 'before-subagent') {
     // Nothing reads the queue when sub-agent briefings or task injection are off: nothing is stored.
     if ((payload.toolName === 'Agent' || payload.toolName === 'Task') && payload.agentPrompt && !momentDisabled(root, 'subagent-start') && !injectionOff(root)) {
@@ -813,18 +1094,46 @@ async function runHookUnscreened(moment: HookMoment, raw: string, opts: { cwd?: 
   // A shell command (after-tools sees them too): count it and record a test run, nothing else, so a
   // shell call stays cheap.
   if (moment === 'after-tools' && payload.command !== undefined && !files.length) {
+    // One time limit for the whole moment: the origins get what the record keeping left.
+    const shellDeadline = Date.now() + (opts.timeoutMs ?? TIMEOUT_MS[moment]);
     if (payload.sessionId) {
       const { recordShellCommand } = await import('../../core/services/test-run-ledger.js');
       await withLoggerOptions({ quiet: true }, async () => recordShellCommand(root, payload.sessionId!, payload.command!, payload.exit, payload.interrupted === true)).catch(() => undefined);
+      // A command that names a test path a pushed line named follows that line. Bounded by the
+      // moment's limit: a shell call is never held up past it.
+      const session = readSession(root, payload.sessionId);
+      if (session.pushed) {
+        // The command may spell the root through a link (`/tmp` for `/private/tmp`): both forms count.
+        const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+        const changed = markUsed(session, { kind: 'command', text: payload.command, root, cwd: start })
+          + (real(root) !== root || real(start) !== start ? markUsed(session, { kind: 'command', text: payload.command, root: real(root), cwd: real(start) }) : 0)
+          + await withinMs(markServedUse(root, session), opts.timeoutMs ?? TIMEOUT_MS[moment], 0);
+        if (changed) await writeSession(root, payload.sessionId, session);
+      }
     }
+    // A failed command: the log lines it printed, resolved to the code that emits them. A
+    // successful one has no output tail, so nothing is matched (change: add-log-anchor-conclusions).
+    if (payload.outputTail) return failedCommandOrigins(root, payload, Math.max(0, shellDeadline - Date.now()), report);
     return silent;
   }
   if (moment === 'before-edit' && !files.length) return silent;
+  // Only the Read tool is a read (a Bash `cat` or a Grep is not); the fast entry applies the same rule.
+  if (moment === 'after-read') return payload.toolName === undefined || payload.toolName === 'Read' ? afterRead(root, payload.sessionId, files, opts.timeoutMs ?? TIMEOUT_MS[moment], report, opts.startedAt ?? Date.now()) : silent;
 
   let timer: NodeJS.Timeout | undefined;
+  const deadline = Date.now() + (opts.timeoutMs ?? TIMEOUT_MS[moment]);
   const timeout = new Promise<'timeout'>(r => { timer = setTimeout(() => r('timeout'), opts.timeoutMs ?? TIMEOUT_MS[moment]); timer.unref?.(); });
+  // A before-edit briefing that started: on an overrun the file still counts as briefed, so the
+  // next edit of it does not pay (and overrun) again.
+  let briefStarted: string | undefined;
   try {
     const session = readSession(root, payload.sessionId);
+    // Use first, then this run's own lines: a line is followed only by what comes after it. An
+    // edit follows the lines that name the edited file; a before-edit is only an intent.
+    const used = session.pushed
+      ? (moment === 'after-tools' ? markUsed(session, { kind: 'edit', files }) : 0)
+        + await Promise.race([markServedUse(root, session), timeout.then(() => 0)])
+      : 0;
     // The commit this session started from: recorded by its first hook (git's empty tree on an
     // unborn branch), reused by every later one.
     if (!session.startHead) session.startHead = (await headSha(root)) ?? EMPTY_TREE;
@@ -834,43 +1143,116 @@ async function runHookUnscreened(moment: HookMoment, raw: string, opts: { cwd?: 
       const runs = await import('../../core/services/test-run-ledger.js');
       if (moment === 'before-edit') {
         if (payload.sessionId) await runs.recordEditIntent(root, payload.sessionId, files).catch(() => undefined);
-        return { items: await beforeEdit(root, files, payload.edit) };
+        // An edit of a file not read (or edited) before in this session: its first-touch briefing,
+        // bounded on its own beside the edit's own checks. `hooks.after-read: false` turns it off too.
+        // Bounded by the time this moment has left (a margin kept for the receipt and the record).
+        // Claude Code only (the proposal's scope): another harness gets the edit's own checks.
+        const briefMs = Math.min(BRIEFING_MS, deadline - Date.now() - BRIEFING_MARGIN_MS);
+        // A file read first (Claude Code requires it for an existing file) was briefed at its read:
+        // its edit still gets the edit moment's own line, the asserting tests, once.
+        const briefedAtRead = files.length === 1 && wasBriefed(session, files[0]);
+        const brief = payload.sessionId && files.length === 1 && opts.harness !== 'codex' && briefMs >= MIN_BRIEFING_MS
+          && !(briefedAtRead && testsStated(session, files[0])) && !momentDisabled(root, 'after-read');
+        if (brief) { session.startedAt ??= new Date().toISOString(); briefStarted = files[0]; }
+        const [items, briefing] = await Promise.all([
+          beforeEdit(root, files, payload.edit),
+          brief ? withinMs<HookItem[] | undefined | 'timeout'>(briefingItems(root, files[0], 'before-edit', session, briefedAtRead ? 'tests' : undefined).catch(() => undefined), briefMs, 'timeout') : Promise.resolve(undefined),
+        ]);
+        // Undefined: the index could not be read; the file is briefed at a later touch.
+        if (brief && briefing !== undefined) { markBriefed(session, files[0]); markBriefed(session, files[0], 'tests'); }
+        return { items: [...items, ...(Array.isArray(briefing) ? briefing : [])] };
       }
       if (moment === 'after-tools') {
         if (payload.sessionId) await runs.recordEdits(root, payload.sessionId, files).catch(() => undefined);
         const ran = new Set<string>();
         return { items: await afterTools(root, files, baseline, ran), ran };
       }
-      return beforeStop(root, baseline, payload.sessionId);
+      return beforeStop(root, baseline, payload.sessionId, deadline);
     });
     const done = await Promise.race([work, timeout]);
-    if (done === 'timeout') { report.outcome = 'overrun'; return silent; }
-    if ('block' in done && done.block) {
-      return { stdout: JSON.stringify({ decision: 'block', reason: done.block }), exitCode: 0 };
+    if (done === 'timeout') {
+      report.outcome = 'overrun';
+      if (briefStarted) { markBriefed(session, briefStarted); markBriefed(session, briefStarted, 'tests'); }
+      if (used || briefStarted) await writeSession(root, payload.sessionId, session);
+      return silent;
     }
     // Once per session per audience: the before-stop receipt is the user's, every other moment
     // speaks to the agent (design section 3).
     const audience = moment === 'before-stop' ? 'user' : 'agent';
     // A finding with no proof is not stated (design section 4); briefings are other moments.
     const all = done.items.filter(hasProof).map(i => ({ ...i, ...withIdentity(i) }));
+    // A completed before-edit starts a new edit call: a line an earlier call never landed is released,
+    // and a line this call states again (shown now or before) waits for this call's edit. An
+    // overrun changes no wait: it cannot tell which lines this call repeats.
+    if (moment === 'before-edit' && session.pushed) {
+      releaseAwaitedEdits(session, files);
+      for (const i of all) if (i.pushed?.files?.some(f => files.includes(f))) rearmWaits(session, i.pushed.kind, i.pushed.files);
+    }
     const reported = new Set(all.map(i => i.identity));
     // Acted-on states (design section 4): after an agent edit, a check that ran to completion and
     // no longer reports a finding on the edited file fixed it; the stop receipt marks what is open.
     if ('ran' in done) for (const check of done.ran) markFixed(session, check, files, reported);
-    if (moment === 'before-stop') markOpen(session, reported);
+    if (moment === 'before-stop') {
+      // A finding handed back at an earlier stop that a completed check no longer reports is fixed.
+      if ('settled' in done && done.settled) markSettledAtStop(session, done.settled, reported, 'off' in done ? done.off : undefined, 'unread' in done ? done.unread : undefined);
+      markOpen(session, reported);
+      // The hand-back (design.md): open findings new since the last stop go to the agent once, as
+      // the reason of a block; a policy block joins it. The stop it holds returns at once (above).
+      // "Once" needs a record: with no session id there is nothing to remember a hand-back by, so
+      // every stop would hold again. Then nothing is handed back (the policy block stays).
+      const back = payload.sessionId ? renderShown(moment, handBackItems(session, all)) : { text: null, shown: [] as HookItem[] };
+      const policy = 'block' in done ? done.block : undefined;
+      if (back.text || policy) {
+        const handed = new Set<string>();
+        for (const i of back.shown as Array<HookItem & { identity: string }>) {
+          session.keys.add(i.key);
+          markHandedBack(session, i.identity, { code: i.code ?? i.key, subject: i.subject ?? '', check: i.check, file: i.file });
+          handed.add(i.identity);
+        }
+        // The user's line rides with the block: the held stop prints nothing more. What is handed
+        // back is in the block's reason, which the user sees too, so it is not repeated.
+        for (const i of back.shown as Array<HookItem & { identity: string }>) {
+          markShown(session, i.identity, { code: i.code ?? i.key, subject: i.subject ?? '', check: i.check, file: i.file }, moment, 'user');
+        }
+        const user = renderShown(moment, all.filter(i => !handed.has(i.identity) && !wasShown(session, i.identity, 'user')));
+        for (const i of user.shown as Array<HookItem & { identity: string }>) {
+          session.keys.add(i.key);
+          markShown(session, i.identity, { code: i.code ?? i.key, subject: i.subject ?? '', check: i.check, file: i.file }, moment, 'user');
+        }
+        // A finding first shown in this receipt is open too.
+        markOpen(session, reported);
+        // One pushed record per line, whoever it was shown to.
+        recordPushed(session, moment, [...back.shown, ...user.shown.filter(i => !handed.has((i as HookItem & { identity: string }).identity))], files);
+        session.lastStop = 'held';
+        session.lastStopSet = true;
+        await writeSession(root, payload.sessionId, session);
+        // The record could not be written (a linked folder, a full disk): handing back now would
+        // hand the same set back at every stop. Then the hand-back waits; the user's line is kept.
+        const kept = !back.shown.length || wasHandedBack(readSession(root, payload.sessionId), (back.shown[0] as HookItem & { identity: string }).identity);
+        const handBack = kept && back.text ? `${back.text}\n${HAND_BACK_NOTE}` : undefined;
+        if (!handBack && !policy) return user.text ? { stdout: JSON.stringify({ systemMessage: user.text }), exitCode: 0 } : silent;
+        report.shown = handBack ? back.shown.length : 0;
+        const reason = [policy, handBack].filter(Boolean).join('\n');
+        return { stdout: JSON.stringify({ decision: 'block', reason, ...(user.text ? { systemMessage: user.text } : {}) }), exitCode: 0 };
+      }
+      session.lastStop = 'free';
+      session.lastStopSet = true;
+    }
     const fresh = all.filter(i => !wasShown(session, i.identity, audience));
     const { text, shown } = renderShown(moment, fresh);
     if (!text) { await writeSession(root, payload.sessionId, session); return silent; }
-    report.shown = shown.length;
+    report.shown = shown.filter(i => !i.once).length; // findings only: a briefing line is a fact
     for (const i of shown as Array<HookItem & { identity: string }>) {
+      if (i.once) continue; // a briefing line is not a finding: kept once by the briefed list
       session.keys.add(i.key);
       markShown(session, i.identity, { code: i.code ?? i.key, subject: i.subject ?? '', check: i.check, file: i.file }, moment, audience);
     }
+    recordPushed(session, moment, shown, files);
     // A finding first shown in this stop receipt is open too.
     if (moment === 'before-stop') markOpen(session, reported);
     await writeSession(root, payload.sessionId, session);
-    // At Stop, context for the model makes it continue working; the advisory receipt is for the
-    // user instead. Only a policy block reaches the model at Stop.
+    // At Stop, context for the model makes it continue working; what is not handed back is the
+    // user's line (design.md).
     if (moment === 'before-stop') return { stdout: JSON.stringify({ systemMessage: text }), exitCode: 0 };
     return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: HOOK_EVENT[moment], additionalContext: text } }), exitCode: 0 };
   } catch (error) {
@@ -895,14 +1277,18 @@ additionalContext. Prints nothing when there is nothing new; always exits 0. Tur
   .action(async (moment: string, options: { harness?: string; scope?: string }) => {
     if (!(HOOK_MOMENTS as readonly string[]).includes(moment)) process.exit(0);
     let raw = '';
-    try { raw = await readStdin(process.stdin, 1500, STDIN_MAX_BYTES); } catch { /* no payload */ }
+    // The after-read fast entry read stdin already when it handed this run over.
+    const preRead = takePreReadStdin();
+    if (preRead !== undefined) raw = preRead;
+    else try { raw = await readStdin(process.stdin, 1500, STDIN_MAX_BYTES); } catch { /* no payload */ }
     // Anything a dependency prints while the receipt is computed is dropped: stdout must carry
     // exactly one JSON object (or nothing) for the harness to parse.
     const write = process.stdout.write.bind(process.stdout);
     process.stdout.write = (() => true) as typeof process.stdout.write;
     let r: HookRunResult;
     let report: HookRunReport | undefined;
-    try { r = await runHook(moment as HookMoment, raw, { userScope: options.scope === 'user', onRun: rep => { report = rep; } }); } finally { process.stdout.write = write; }
+    const startedAt = Date.now() - process.uptime() * 1000;
+    try { r = await runHook(moment as HookMoment, raw, { userScope: options.scope === 'user', harness: options.harness, startedAt, onRun: rep => { report = rep; } }); } finally { process.stdout.write = write; }
     // The hook's one stdout write is also its screening choke point: every moment's
     // additionalContext is repository-derived text headed straight into model context, and only
     // 'subagent-start' sanitized its own. The class only removes characters inside the JSON's

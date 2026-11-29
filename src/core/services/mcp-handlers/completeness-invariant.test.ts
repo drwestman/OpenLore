@@ -249,6 +249,7 @@ describe('every incomplete answer names WHICH part is incomplete', () => {
       unsupported: true,
       notReady: true,
       notAssessed: ['openapi.yaml'],
+      parseFailures: [{ file: 'a.ts', revision: 'head', cause: 'syntax error at line 3' }],
       boundaries: ['an external callee was not analyzed'],
       truncated: 7,
       'truncation.bounded': true,
@@ -264,6 +265,10 @@ describe('every incomplete answer names WHICH part is incomplete', () => {
       evidenceUnverifiable: [{ id: 'm1' }],
       opaqueEnvSources: ['a secrets manager'],
       'partialIndex.partial': true,
+      checksIncomplete: ['import_cycles'],
+      incomplete: { envDeclarations: 'the env check threw' },
+      'checkWeakening.incomplete': ['file cap'],
+      notAssessedFiles: ['deploy/main.tf'],
     };
     // Guard the table itself: a new channel must be exercised here, not silently skipped.
     expect(Object.keys(firingValue).sort()).toEqual(DISCLOSURE_CHANNELS.map(c => c.path).sort());

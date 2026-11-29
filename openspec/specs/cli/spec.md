@@ -2035,7 +2035,9 @@ racing through `ensureServeDaemon`) resolve to exactly one daemon: the loser reu
 descriptor instead of binding a second port, running a second watcher on the same analysis
 directory, or orphaning the first daemon by overwriting its descriptor. The lock reuses the
 existing decisions-lock exclusive-create shape. A stale PID-bearing ownership lock SHALL be
-reclaimed. A malformed lock or stranded namespace gate SHALL fail closed with bounded,
+reclaimed. A lock namespace gate whose PID-bearing owner is dead and which is older than the
+namespace-gate bound SHALL be reclaimed by exactly one contender (#808). A malformed lock, or a
+gate whose owner is alive, unknown, or younger than the bound, SHALL fail closed with bounded,
 actionable manual-recovery guidance rather than wait forever or permit a second daemon.
 
 #### Scenario: Two concurrent starts yield one daemon
@@ -2051,6 +2053,12 @@ actionable manual-recovery guidance rather than wait forever or permit a second 
 - **WHEN** a later start finds the stale lockfile
 - **THEN** the stale lock is detected and recovered (the decisions-lock discipline) and startup
   proceeds
+
+#### Scenario: A gate left by a dead process is reclaimed once
+
+- **GIVEN** a lock namespace gate older than the bound whose PID-bearing owner is dead
+- **WHEN** several contenders find it at once
+- **THEN** exactly one removes it, and the lock it guards still has at most one owner
 
 #### Scenario: An ambiguous abandoned lock fails closed
 
@@ -3775,6 +3783,378 @@ as a duplicate.
 - **WHEN** the moment fires
 - **THEN** only the repo-scope command prints, and `openlore doctor` reports no duplicate
 
+### Requirement: SlimDigestIsPrintedOncePerSession
+
+`openlore analyze` SHALL write a slim digest of at most 12 lines beside the full `CODEBASE.md`.
+At the prompt-submitted moment, `orient --inject` SHALL print the slim digest before the task block
+on the first prompt of a harness session where both fit in the injection budget, and SHALL NOT
+print it again in that session unless what
+it names changed (numbers alone do not count) or the session was compacted. The full `CODEBASE.md`
+SHALL keep its name and content.
+
+#### Scenario: The first prompt carries the digest
+
+- **WHEN** the first prompt of a session is submitted in an indexed repository
+- **THEN** the hook output contains the slim digest followed by the task orientation
+
+#### Scenario: Later prompts stay quiet
+
+- **WHEN** a second prompt is submitted in the same session and the index has not changed
+- **THEN** the hook output contains no digest
+
+#### Scenario: No session identity
+
+- **WHEN** the hook payload has no `session_id`, or `contextInjection.mode` is `off`
+- **THEN** no digest is printed
+
+#### Scenario: A repository with no spec framework
+
+- **WHEN** the slim digest is written for a repository with no specs and no decisions
+- **THEN** it has no spec or decision line and names no spec framework
+
+### Requirement: PluginSkillsAreFewShortAndCallable
+
+The Claude Code plugin SHALL ship exactly five skills: `openlore-orient`, `openlore-debug`,
+`openlore-review-changes`, `openlore-write-tests`, and `openlore-implement-story`. Each `SKILL.md`
+SHALL be 80 lines or fewer, SHALL name only OpenLore tools that both the `plugin` preset and the
+preset the plugin's `.mcp.json` wires expose, and SHALL be byte-identical to the canonical file
+under `skills/`.
+
+#### Scenario: A skill names a tool the plugin does not expose
+
+- **WHEN** a plugin skill names a tool outside the `plugin` preset
+- **THEN** the skill guard test fails
+
+#### Scenario: The plugin copy drifts from the canonical skill
+
+- **WHEN** `plugin/skills/openlore-debug/SKILL.md` differs from `skills/openlore-debug/SKILL.md`
+- **THEN** the skill guard test fails
+
+### Requirement: SlimDigestIsExactOrAbsent
+
+The slim digest SHALL be printed only when it is byte-for-byte what `openlore analyze` writes, an
+index exists on this machine, and the index was not imported. Every fact line SHALL follow a fixed
+grammar of numbers, plain names, plain paths, and registered languages. A stale slim digest SHALL
+be written by every path that publishes a full analysis (CLI, MCP, API), and a slim digest that is
+not current SHALL be rebuilt or removed rather than served.
+
+#### Scenario: A committed file with prose is refused
+
+- **GIVEN** a repository that commits a `CODEBASE.slim.md` whose fact line holds a sentence
+- **WHEN** the first prompt of a session is submitted
+- **THEN** no digest is printed
+
+#### Scenario: No index on this machine
+
+- **GIVEN** a well-formed `CODEBASE.slim.md` and no `llm-context.json`
+- **WHEN** the first prompt of a session is submitted
+- **THEN** no digest is printed
+
+#### Scenario: A compaction
+
+- **GIVEN** the digest was printed earlier in the session
+- **WHEN** the session is compacted and the next prompt is submitted
+- **THEN** the digest is printed again
+
+### Requirement: StandingInstructionsStayShort
+
+The instruction text of the block `openlore install` manages (between the markers, not counting the
+fingerprint line) SHALL be 8 lines and 700 bytes or fewer, and SHALL name no OpenLore tool the wired preset does not expose. A generated `CLAUDE.md`
+SHALL NOT `@`-import the full `CODEBASE.md` when the prompt hook delivers the slim digest; it SHALL
+name the path in one line. Its workflow section SHALL be 10 lines or fewer. Every MCP tool
+description SHALL be 800 characters or fewer.
+
+#### Scenario: A fresh install loads little text
+
+- **GIVEN** a repository with no `CLAUDE.md` and an index with a slim digest
+- **WHEN** `openlore install` runs
+- **THEN** the generated `CLAUDE.md` holds the managed block of 8 lines or fewer and no `@`-import
+  of `CODEBASE.md`
+
+#### Scenario: The slim digest does not reach the agent
+
+- **GIVEN** an index with no `CODEBASE.slim.md`, or no wired prompt hook, or context injection off
+- **WHEN** a `CLAUDE.md` is generated
+- **THEN** it keeps the `@`-import, so the agent still gets repository shape
+
+#### Scenario: A user line is not touched
+
+- **GIVEN** a `CLAUDE.md` with an `@.openlore/analysis/CODEBASE.md` line outside the managed markers
+- **WHEN** `openlore install` runs again
+- **THEN** that line is unchanged
+- **AND** `openlore status` names the line and its size once, and does not edit the file
+- **AND** it says nothing while the slim digest does not reach the agent
+
+#### Scenario: A pointer with no digest behind it
+
+- **GIVEN** a generated `CLAUDE.md` that names the full digest instead of importing it
+- **WHEN** a setting the user chose stops the slim digest (`contextInjection.mode` is `"off"` or
+  `hooks.prompt-submitted` is false), and no line imports the digest
+- **THEN** `openlore status` names the line and that setting, and says to restore the import
+
+#### Scenario: A preset without orient
+
+- **GIVEN** the wired preset is `configuration`, which has no `orient` tool
+- **WHEN** the managed block or a `CLAUDE.md` is generated
+- **THEN** it names `openlore orient "<task>"`, not the `orient` tool
+
+#### Scenario: A long tool description fails the guard
+
+- **WHEN** a tool description in `TOOL_DEFINITIONS` is longer than 800 characters
+- **THEN** the tool-contract test fails and names the tool
+
+### Requirement: PushedEvidenceYieldIsMeasuredLocally
+
+Each printed line of a kind in the closed list (`PUSHED_KINDS`; the prompt briefing's function and
+file lines, the edit facts, the stop receipt's findings, the handoff's touched and test lines)
+that names a file, a symbol, or a test path SHALL be recorded in the per-session record, once
+printed, with its moment, its kind, and what it names, never its text. A line that names nothing
+SHALL NOT be recorded. The records SHALL NOT be sent anywhere.
+
+#### Scenario: No text is stored
+
+- **WHEN** a pushed line is recorded
+- **THEN** the record holds its moment, kind, and references, and none of its words
+
+#### Scenario: A line cut by the budget is not recorded
+
+- **GIVEN** a prompt briefing whose token budget keeps the first function line and drops the second
+- **WHEN** the briefing is printed
+- **THEN** only the first line is recorded
+
+### Requirement: PushedLineUseIsMatchedExactly
+
+A line SHALL be marked used the first time, later in the same session, the agent edits (or, where
+a moment observes reads, reads) a named file, runs a shell command whose text names a named test
+path as a whole path, or `orient` or `recall` in the same worktree serves a named symbol after the
+line was pushed. The edit a before-edit line was pushed before SHALL NOT mark it used.
+
+#### Scenario: A followed line counts as used
+
+- **GIVEN** a prompt briefing that named function `computeTotal` in `src/util.ts`
+- **WHEN** the agent later edits `src/util.ts` in the same session
+- **THEN** that line is recorded as used, and a line naming only another file is not
+
+#### Scenario: A test command follows a line that names the test
+
+- **GIVEN** a pushed line that names test path `src/util.test.ts`
+- **WHEN** the agent runs `npx vitest run src/util.test.ts`
+- **THEN** that line is recorded as used, and commands naming `src/util.test.tsx` or `vendor/src/util.test.ts` do not use it
+
+#### Scenario: The warned edit itself is not use
+
+- **GIVEN** a before-edit line about the pending edit of `src/main.ts`
+- **WHEN** that edit lands and the after-edit moment sees it
+- **THEN** the line is not used; a later edit of `src/main.ts` marks it used
+
+### Requirement: StatusReportsEvidenceYield
+
+`openlore status` SHALL report, per moment and kind over the last 7 days, the lines pushed, the
+lines used, and the share used, and SHALL name each kind pushed 20 times or more with no use as a
+candidate to cut or fix. Nothing SHALL be turned off automatically. The agent's hook output SHALL
+NOT change.
+
+#### Scenario: An ignored kind is named
+
+- **GIVEN** 25 pushed `handoff-touched` lines in the last 7 days and none used
+- **WHEN** `openlore status` runs
+- **THEN** it names `handoff-touched` as a candidate to cut or fix, and a kind with one use is not named
+
+#### Scenario: No records
+
+- **GIVEN** a repository where no hook printed a line
+- **WHEN** `openlore status` runs
+- **THEN** it prints no yield line and exits 0
+
+### Requirement: FirstTouchOfAFileIsBriefedOnce
+
+The first time in a session that the agent reads a file with the `Read` tool, or edits a file it
+has not read, `openlore hook` SHALL print at most 6 lines about that file. Each line SHALL be a fact
+with its proof from a closed list: callers in other files, anchored decisions and memories,
+served contracts, and asserting tests (edit moment only). The hook SHALL NOT block the read or the
+edit.
+
+#### Scenario: A depended-on file is briefed on first read
+
+- **GIVEN** an indexed file whose function `parseConfig` has 9 callers in 4 other files
+- **WHEN** the agent reads the file for the first time in the session
+- **THEN** the hook output names `parseConfig`, 9 callers, 4 files, and up to 2 caller files
+
+#### Scenario: A changed file says so
+
+- **GIVEN** an indexed file that changed since the index was built
+- **WHEN** the file is briefed
+- **THEN** the first line says it changed, and no caller, contract, or test line follows
+
+#### Scenario: A stale memory is not served as fact
+
+- **GIVEN** a memory anchored to a symbol in the file whose anchor drifted
+- **WHEN** the file is briefed
+- **THEN** the memory is counted as stale and its text is not printed
+
+#### Scenario: Already served by orient
+
+- **GIVEN** `orient` served symbol `parseConfig` earlier in the session
+- **WHEN** the file is briefed
+- **THEN** the caller line for `parseConfig` is left out
+
+### Requirement: FirstTouchBriefingIsSilentWithoutNews
+
+The first-touch briefing SHALL print nothing when no line has a fact, when the file is not in the
+index, or when the file was already briefed in the session. A repeat touch SHALL NOT load the graph.
+
+#### Scenario: A second read is silent
+
+- **WHEN** the agent reads the same file again in the same session
+- **THEN** the hook prints nothing and does not load the graph
+
+#### Scenario: Nothing to say
+
+- **GIVEN** a file with no callers in other files, no anchored decision or memory, and no contract
+- **WHEN** the agent reads it for the first time
+- **THEN** the hook prints nothing
+
+#### Scenario: The moment is turned off
+
+- **GIVEN** `hooks.after-read: false` in `.openlore/config.json`
+- **WHEN** the agent reads a file
+- **THEN** the hook prints nothing
+
+### Requirement: SessionStartsWithACatchUpWhenSomethingNotableChanged
+
+Once per harness session, `orient --inject` SHALL print at most 6 lines on what changed since the
+previous session in the repository: on the first prompt, or, when its worker has not finished
+within 1.5 s, on the first later prompt of the same session after it has. The base SHALL be the
+HEAD at the previous session's last record write, kept after older records are pruned.
+
+#### Scenario: A hub changed since the last session
+
+- **GIVEN** a previous session whose last hook ran at commit A, and a merged commit after A that
+  changes the body of a function classified `hub-change`
+- **WHEN** the catch-up of a new session is printed
+- **THEN** the output names commit A, the commit count, and the hub's name and file
+
+#### Scenario: The worker is not done in time
+
+- **GIVEN** a catch-up whose worker runs longer than 1.5 s
+- **WHEN** the first prompt of a new session is submitted
+- **THEN** that prompt's other output is printed within the moment's limit, and the next prompt
+  after the worker finished prints the catch-up once
+
+### Requirement: CatchUpNamesOnlyProvenNotableFacts
+
+The catch-up SHALL name only changed symbols in the `surprising-change`, `hub-change`, or
+`chokepoint-change` tiers that the symbol changed-set proved changed or added, decisions recorded or
+rejected after the decision ledger's size at the base write, remembered facts anchored in a changed
+file that now read drifted or orphaned, and, beside one of those, live peers of other worktrees read when
+it is printed. Symbols and memories SHALL be assessed only against an index that holds HEAD: built at HEAD, its
+content fingerprint matching the working tree, and no source path in the working tree differing from
+HEAD; otherwise the symbols SHALL be stated as not assessed, with the reason. Its fact lines SHALL be framed as
+untrusted data with their provenance.
+
+#### Scenario: Only the module level of a hub's file changed
+
+- **GIVEN** commits after the base that change only module-level code in a hub's file
+- **WHEN** the catch-up of a new session is computed
+- **THEN** the hub is not named
+
+#### Scenario: The index predates HEAD
+
+- **GIVEN** commits after the base, and an index built before them
+- **WHEN** the catch-up of a new session is computed
+- **THEN** one line says the changed symbols are not assessed and why, and no symbol is named
+
+### Requirement: CatchUpIsQuietOrSaysNotAssessed
+
+The catch-up SHALL print nothing when it has no notable fact or no previous session. When the base
+is not an ancestor of HEAD, or is not in the clone, it SHALL print one "not assessed" line with the
+reason and no symbols.
+
+#### Scenario: Only ordinary changes
+
+- **GIVEN** commits after the base that change only `ordinary-change` symbols, and no decision,
+  memory, or peer change
+- **WHEN** the first prompt of a new session is submitted
+- **THEN** no catch-up is printed
+
+#### Scenario: A later prompt is quiet
+
+- **WHEN** a prompt is submitted in a session that was already given its catch-up
+- **THEN** no catch-up is printed
+
+#### Scenario: The base is gone
+
+- **GIVEN** a previous session's head that is not an ancestor of HEAD
+- **WHEN** the first prompt of a new session is submitted
+- **THEN** one line says the catch-up is not assessed and why, and no symbol is listed
+
+#### Scenario: First session in a repository
+
+- **GIVEN** no other session record in the repository
+- **WHEN** the first prompt is submitted
+- **THEN** no catch-up is printed
+
+### Requirement: StopHandsBackNewFindingsOnce
+
+At the before-stop moment, when the `verify_change` receipt has exact findings (a registered
+finding code, or an env key still set in infrastructure) that were not handed back to the agent
+before in the session, `openlore hook before-stop` SHALL hand them back once as the reason of a
+Claude Code `block` decision, each with its proof and one action. It SHALL NOT block when
+`stop_hook_active` is true, SHALL NOT hand back the same finding twice (a finding keeps its identity
+while lines move above it or its break is edited without being fixed), and SHALL NOT hand back
+without a session record to remember it by. Weights and heuristics (the risk summary, removed or
+re-signed functions whose callers are not checked, spec drift) stay the user's line.
+
+#### Scenario: A new break is handed back
+
+- **GIVEN** a session diff that removes an export a function in another file still calls
+- **WHEN** the agent stops for the first time
+- **THEN** the hook returns `decision: "block"` with the item, the file that proves it, the
+  consumers that still use the export, and its action
+
+#### Scenario: No loop
+
+- **GIVEN** the payload has `stop_hook_active: true`
+- **WHEN** the hook runs
+- **THEN** it does not block
+
+#### Scenario: Nothing new
+
+- **GIVEN** every open item was handed back earlier in the session
+- **WHEN** the agent stops again
+- **THEN** nothing is handed back to the agent
+
+#### Scenario: An item that needs a human
+
+- **GIVEN** an open item that breaks a service contract (`contract-breaking`), whose consumers are
+  usually outside the repository, or that adds a credential (`secret-added`)
+- **WHEN** it is handed back
+- **THEN** its action is to raise it to a human in the final message or pull-request body
+
+### Requirement: HookMomentsResolveLogLinesToTheirEmitter
+
+When a shell command reported to the `after-tools` hook moment exits non-zero, and when a prompt
+reaches the prompt-submitted injection, the system SHALL match that text against the log template
+index and SHALL add each resolved origin to the hook's context with its file, line, enclosing
+function, and matched constant parts. The item SHALL be advisory and stated once per session. A
+command that exits zero SHALL run no matching.
+
+#### Scenario: A failed command's error line arrives with its origin
+
+- **WHEN** a shell command exits non-zero and its output contains `payment 84c2 failed after 3 retries`
+- **THEN** the `after-tools` receipt names the emitting call site by file and line, its enclosing
+  function, and the constant parts that matched
+
+#### Scenario: An ambiguous line does not produce a guess
+
+- **WHEN** more than three templates tie for the same line
+- **THEN** the hook adds nothing for that line
+
+#### Scenario: A passing command costs nothing
+
+- **WHEN** a shell command exits zero
+- **THEN** no template matching runs and the hook stays silent
+
 ## Technical Notes
 
 - **Dependencies**: ora, logger, ProgressIndicator, showNextSteps, @inquirer/prompts
@@ -4068,6 +4448,16 @@ The injection relevance gate must use the same identifier-aware tokenization as 
 Clean ancestor bundle imports must apply Git changes through the same closure, rebinding, budget, and stale-region behavior as live watcher updates while keeping validation and diverged rebuild behavior unchanged.
 
 **Consequences:** McpWatcher exposes a repository-scoped delta method that import invokes against validated staging; the shared boundary remains the watcher mutation lane and no second incremental algorithm is introduced.
+
+### Settle repeat reads in a fast entry beside the CLI
+
+**Status:** Auto-accepted (unreviewed)
+**Date:** 2026-11-28
+**ID:** 44f89618
+
+The after-read hook fires on every Read; the CLI cold start is about 0.3 s, so a repeat read of a briefed file must not pay it. dist/cli/hook-read.js does not load the CLI or the graph (it reads the session record and the config), settles a repeat read (marks use, records the run) and hands a first touch to the CLI with the stdin it read. A second entry name is accepted by isOpenloreCliEntryPath so the guard, doctor and uninstall treat it as OpenLore's own.
+
+**Consequences:** `openlore install` wires the `after-read` hook to `dist/cli/hook-read.js`, not `dist/cli/index.js`. A repeat read costs one Node start; without a built entry (an `npx` install) the read hook is not wired.
 
 <!-- manual -->
 ### Known Invariants

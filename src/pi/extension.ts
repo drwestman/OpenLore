@@ -1381,10 +1381,11 @@ export const NAV_TOOLS: NavToolSpec[] = [
   {
     name: 'verify_change',
     label: 'openlore verify_change',
-    description: 'Before landing a change, get ONE severity-ranked checklist of what it breaks and what to re-run: each item names its subject, the check that found it, a severity, and the single next action, plus the tests to run. Composes blast_radius and structural_diff; advisory, runs nothing and edits nothing.',
+    description: 'Before landing a change, get ONE severity-ranked checklist of what it breaks and what to re-run: each item names its subject, the check that found it, a severity, and the fact behind it, plus the tests to run. Covers breaking exports, contract breaks, env keys still set, new architecture violations, added credentials, and new import cycles. Advisory, runs nothing and edits nothing.',
     guideline: 'Right before you commit or finish a change, call openlore_verify_change to get a single ordered action list — the breaks to fix and the tests to run — distilled from the diff. With no arguments it uses your uncommitted changes (diff vs HEAD). It is a grader, not an author: act on the list; it runs and edits nothing. Its sibling blast_radius returns the fuller structured briefing.',
     parameters: Type.Object({
       baseRef: Type.Optional(Type.String({ description: 'Git ref to diff the working tree against (e.g. "HEAD", "main"). Optional — defaults to HEAD (uncommitted changes).' })),
+      staged: Type.Optional(Type.Boolean({ description: 'Grade the staged diff. Fails, naming the files, when the working tree has unstaged or untracked changes.' })),
     }),
   },
   {
@@ -1435,8 +1436,8 @@ export const NAV_TOOLS: NavToolSpec[] = [
     description: 'Verify a structural claim against the graph before asserting it — "X is dead", "Y calls Z", "Z is safe to change" — or a decision-authority claim ("ADR abc12345 governs this") before citing it, and get a deterministic verdict (confirmed / refuted / unverifiable) with a citation receipt.',
     guideline: 'Before you tell the user a structural fact ("X is dead", "Y calls Z", "this is safe to change"), or cite a decision id to a human, call openlore_verify_claim with `kind` and `subject` (and `object` for relational kinds: calls, reaches, impacts). For `decision-current`, `subject` is the 8-character decision id — a "refuted" verdict names the live superseder to cite instead. Before you say code is tested, use `tested`: it is confirmed only when a test asserts on the symbol\'s output. An "unverifiable" verdict means hedge or read the source rather than assert.',
     parameters: Type.Object({
-      kind: StringEnum(['calls', 'reaches', 'dead', 'impacts', 'safe-to-change', 'decision-current', 'decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current', 'tested'] as const, { description: 'REQUIRED. The kind of claim to verify.' }),
-      subject: Type.String({ description: 'REQUIRED. A symbol; a decision id; "METHOD /path"; or a leaseToken.' }),
+      kind: StringEnum(['calls', 'reaches', 'dead', 'impacts', 'safe-to-change', 'decision-current', 'decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current', 'tested', 'log-origin'] as const, { description: 'REQUIRED. The kind of claim to verify.' }),
+      subject: Type.String({ description: 'REQUIRED. A symbol; a decision id; "METHOD /path"; a leaseToken; or a printed log line.' }),
       object: Type.Optional(Type.String({ description: 'The second symbol — required for relational kinds (calls, reaches, impacts).' })),
     }),
   },
@@ -1958,9 +1959,9 @@ export function piActivatorDescription(): string {
  * raising a budget changes both a number and its rationale (the STANDING_CONTEXT_BUDGETS pattern).
  */
 export const PI_STANDING_CONTEXT_BUDGETS: Record<PiSessionToolSurface, { baselineTokens: number; maxTokens: number; rationale: string }> = {
-  lean: { baselineTokens: 2_977, maxTokens: 3_180, rationale: 'Includes the configuration workflow actions on openlore_configure (188 tokens, loosely typed arguments); measured baseline plus 6.8% headroom.' },
+  lean: { baselineTokens: 3_006, maxTokens: 3_180, rationale: 'Includes the configuration workflow actions on openlore_configure (188 tokens, loosely typed arguments); re-measured at 3,006, an earlier drift that trim-standing-agent-instructions (MCP descriptions only) does not move; plus 5.8% headroom.' },
   search: { baselineTokens: 240, maxTokens: 300, rationale: 'Measured budget for orient and search_code; Pi tool_search loads specialized tools only when requested.' },
-  all: { baselineTokens: 8_825, maxTokens: 9_400, rationale: 'Grew with verify_change, certify_provenance, certify_merge, and fleet_status (the moat/interop features); measured baseline plus 6.5% headroom.' },
+  all: { baselineTokens: 9_039, maxTokens: 9_400, rationale: 'Grew with verify_change, certify_provenance, certify_merge, and fleet_status (the moat/interop features); re-measured at 9,039, an earlier drift that trim-standing-agent-instructions (MCP descriptions only) does not move; plus 4.0% headroom.' },
 };
 
 /** Deterministic estimate (characters / 4) of what the given registered tools add to the prompt. */

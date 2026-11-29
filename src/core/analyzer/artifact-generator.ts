@@ -26,6 +26,8 @@ import {
   ARTIFACT_CALL_GRAPH_DB,
   ARTIFACT_STYLE_FINGERPRINT,
   ARTIFACT_PARSE_HEALTH,
+  ARTIFACT_LOG_TEMPLATES,
+  ARTIFACT_FFI_BINDINGS,
   ARTIFACT_DYNAMIC_BOUNDARY,
   MAX_HTML_INLINE_SCRIPT_CHARS,
   SOURCE_SCAN_MAX_FILE_BYTES,
@@ -36,6 +38,8 @@ import { CfgSpill, sweepLeakedCfgSpills } from './cfg-spill.js';
 import { buildStyleFingerprint, type StyleFingerprint } from './style-fingerprint.js';
 import { buildParseHealthReport, isLossyUtf8, type ParseHealthReport, type FileParseHealth } from './parse-health.js';
 import { buildDynamicBoundaryReport, type DynamicBoundaryReport } from './dynamic-boundary.js';
+import { buildLogTemplateReport, type LogTemplateReport } from './log-template-extractor.js';
+import { buildFfiReport, type FfiReport } from './ffi-bindings.js';
 import {
   resolveMemoryStrategy,
   withCfgOverlayShed,
@@ -299,6 +303,13 @@ export interface AnalysisArtifacts {
    */
   dynamicBoundary?: DynamicBoundaryReport;
   /**
+   * Log and error message templates by file (change: add-log-anchor-conclusions). Absent when no
+   * file of a template language was walked. Persisted as its own `log-templates.json`.
+   */
+  logTemplates?: LogTemplateReport;
+  /** Cross-language bindings and computed foreign names (change: add-ffi-boundary-edges). Absent when none. */
+  ffiBindings?: FfiReport;
+  /**
    * A one-line note about the Pass-1 extraction lane, present ONLY when something degraded
    * (change: optimize-parallel-extraction-pool) — a worker failed, or the worker pool could
    * not be used at all. It describes HOW the facts were computed, never WHAT they are.
@@ -437,6 +448,8 @@ export class AnalysisArtifactGenerator {
   private _parseHealth?: ParseHealthReport;
   /** Dynamic-boundary report computed during the last generateLLMContext (call-graph walk). */
   private _dynamicBoundary?: DynamicBoundaryReport;
+  private _logTemplates?: LogTemplateReport;
+  private _ffiBindings?: FfiReport;
   /**
    * What the graceful-degradation ladder shed on the last build under memory pressure, if anything
    * (change: make-analyze-scale-to-any-repo). Undefined at full fidelity. Also folded into
@@ -454,6 +467,8 @@ export class AnalysisArtifactGenerator {
   private _pass1Memo?: Pass1MemoWrite;
   /** SHA-256 of the bytes each analyzed file was read as; written beside the graph. */
   private _fileHashes?: Map<string, string>;
+  /** Fresh fact digests from this build's Pass 1, and the paths it analyzed (add-incremental-early-cutoff). */
+  private _factDigests?: { fresh: Map<string, string | undefined>; analyzedPaths: string[] };
   /** Off-heap overlay hand-off for this build; drained into `cfg_overlay` after `clearAll()`. */
   private _cfgSpill: CfgSpill | undefined;
   /** Files reused vs. re-extracted on the last build — surfaced by the analyze summary. */
@@ -534,6 +549,8 @@ export class AnalysisArtifactGenerator {
       styleFingerprint: this._styleFingerprint,
       parseHealth: this._parseHealth,
       dynamicBoundary: this._dynamicBoundary,
+      logTemplates: this._logTemplates,
+      ffiBindings: this._ffiBindings,
       extractionLaneNote: this._extractionLaneNote,
       pass1CacheNote: this._pass1CacheNote,
       memoryDegradation: this._memoryDegradation,
@@ -687,6 +704,27 @@ export class AnalysisArtifactGenerator {
         );
       }
 
+      // Log and error message templates (change: add-log-anchor-conclusions) — same fail-soft and
+      // delete-when-absent as the sidecars above: a repository that no longer holds a template
+      // language must not keep serving the last run's templates.
+      if (artifacts.logTemplates) {
+        saves.push(
+          atomicWriteFile(
+            join(this.options.outputDir, ARTIFACT_LOG_TEMPLATES),
+            JSON.stringify(artifacts.logTemplates),
+          ).catch(() => {})
+        );
+      } else {
+        saves.push(
+          rm(join(this.options.outputDir, ARTIFACT_LOG_TEMPLATES), { force: true }).catch(() => {})
+        );
+      }
+
+      // Cross-language bindings (change: add-ffi-boundary-edges) — fail-soft like the sidecars above.
+      // Written even when empty: an absent file means an index built before it, and the incremental
+      // writers then join nothing rather than against a partial binding set.
+      saves.push(atomicWriteFile(join(this.options.outputDir, ARTIFACT_FFI_BINDINGS), JSON.stringify(artifacts.ffiBindings ?? buildFfiReport(undefined))).catch(() => {}));
+
       // Precomputed reachability structure (change: optimize-reachability-precompute):
       // SCC condensation + CSR adjacency, so the reachability tools traverse a lookup
       // instead of rebuilding adjacency per call. Stamped with the same graph digest
@@ -718,7 +756,7 @@ export class AnalysisArtifactGenerator {
           const dbPath = join(this.options.outputDir, ARTIFACT_CALL_GRAPH_DB);
           await writeEdgesToSQLite(
             artifacts.llmContext.callGraph, dbPath, this.options.rootDir, artifacts.llmContext.cfgs,
-            this._pass1Memo, this._cfgSpill, this._fileHashes,
+            this._pass1Memo, this._cfgSpill, this._fileHashes, this._factDigests,
           );
         }
       } catch {
@@ -729,6 +767,7 @@ export class AnalysisArtifactGenerator {
         // carry-forward, the dependency-graph write, the fingerprint — has any use for them.
         this._pass1Memo = undefined;
         this._fileHashes = undefined;
+        this._factDigests = undefined;
         // The spill has either been drained into the table or abandoned; either way the file is
         // temporary and must not outlive the build.
         await this._cfgSpill?.dispose();
@@ -1775,6 +1814,9 @@ export class AnalysisArtifactGenerator {
     // else. Writes are buffered and persisted by generateAndSave through the same handle that
     // rebuilds the graph.
     const memo = await this.openPass1Memo();
+    // Fact digests of the files Pass 1 extracts (change: add-incremental-early-cutoff); files the
+    // memo serves keep the digest stored for their unchanged content (see `writeEdgesToSQLite`).
+    const factDigests = new Map<string, string | undefined>();
     let callGraphResult: import('./call-graph.js').CallGraphResult;
     try {
       // Hand the overlay off to disk as it is produced (issue #304). It is pure write-through —
@@ -1793,6 +1835,7 @@ export class AnalysisArtifactGenerator {
       this._cfgSpill = await CfgSpill.open(this.options.outputDir);
       const builder = new CallGraphBuilder({
         ...(memo ? { pass1Cache: memo.cache } : {}),
+        factDigests,
         ...(this._cfgSpill ? { cfgSpill: this._cfgSpill } : {}),
         ...(contractFiles.length ? { contractFiles: withoutClientSchemas(contractFiles) } : {}),
         ...(skippedContractFiles.length ? { contractFilesSkipped: skippedContractFiles } : {}),
@@ -1817,6 +1860,7 @@ export class AnalysisArtifactGenerator {
       memo?.close();
     }
     this._fileHashes = fileHashes;
+    this._factDigests = { fresh: factDigests, analyzedPaths: callGraphFiles.map(f => f.path) };
     this._pass1Memo = memo
       ? { ...memo.cache.take(), analyzedPaths: callGraphFiles.map(f => f.path) }
       : undefined;
@@ -1881,6 +1925,12 @@ export class AnalysisArtifactGenerator {
     this._dynamicBoundary = buildDynamicBoundaryReport(
       [...(callGraphResult.dynamicBoundaryByFile?.values() ?? [])],
     );
+
+    // Log and error message templates (change: add-log-anchor-conclusions): a pure rollup of the
+    // per-file records Pass 1 extracted, in path order.
+    this._logTemplates = buildLogTemplateReport(callGraphResult.logTemplatesByFile, callGraphResult.logTemplateFilesScanned);
+    // Cross-language bindings (change: add-ffi-boundary-edges): a pure rollup, in path order.
+    this._ffiBindings = buildFfiReport(callGraphResult.ffiByFile);
 
     // Intra-procedural CFG/def-use overlay (spec: add-intraprocedural-cfg-dataflow-overlay).
     // Transient: persisted to SQLite by writeEdgesToSQLite, then stripped before
@@ -2051,6 +2101,7 @@ export async function writeEdgesToSQLite(
   pass1Memo?: Pass1MemoWrite,
   cfgSpill?: CfgSpill,
   fileHashes?: ReadonlyMap<string, string>,
+  factDigests?: { fresh: ReadonlyMap<string, string | undefined>; analyzedPaths: readonly string[] },
 ): Promise<void> {
   const { EdgeStore } = await import('../services/edge-store.js');
   // Analyze/write path: this is the one site allowed to drop-and-rebuild on a
@@ -2075,6 +2126,29 @@ export async function writeEdgesToSQLite(
       ? callGraph.inheritanceEdges.map(e => ({ ...e, parentId: norm(e.parentId), childId: norm(e.childId) }))
       : callGraph.inheritanceEdges;
 
+    // Fact digests (change: add-incremental-early-cutoff): one row per analyzed file with a recorded
+    // hash. A file Pass 1 extracted takes its fresh digest; a file the memo served keeps the row
+    // stored for its unchanged content, written by this same extractor. Anything else gets the
+    // "no digest" row, which costs that file one full-path edit and never a wrong cutoff.
+    let digestRows: Array<{ filePath: string; contentHash: string; digest: string | undefined }> | undefined;
+    let digestStamp = '';
+    if (factDigests && fileHashes) {
+      const { computeExtractorStamp } = await import('./pass1-fact-cache.js');
+      digestStamp = computeExtractorStamp();
+      const previous = store.getFactDigestRows(digestStamp);
+      digestRows = [];
+      for (const path of factDigests.analyzedPaths) {
+        const contentHash = fileHashes.get(path);
+        if (contentHash === undefined) continue;
+        const filePath = norm(path);
+        const reused = previous.get(filePath);
+        const digest = factDigests.fresh.has(path)
+          ? factDigests.fresh.get(path)
+          : reused?.contentHash === contentHash ? reused.digest : undefined;
+        digestRows.push({ filePath, contentHash, digest });
+      }
+    }
+
     const hubIds   = new Set(callGraph.hubFunctions.map(n => norm(n.id)));
     const entryIds = new Set(callGraph.entryPoints.map(n => norm(n.id)));
 
@@ -2096,6 +2170,7 @@ export async function writeEdgesToSQLite(
       store.clearAll();
       // In the same transaction as the graph, so the hashes always describe the bytes it was built from.
       if (fileHashes) store.setFileHashes([...fileHashes].map(([path, hash]) => [norm(path), hash]));
+      if (digestRows) store.replaceFactDigests(digestRows, digestStamp);
       store.insertNodes(prodNodes, hubIds, entryIds);
       store.insertEdges(prodEdges);
       store.insertInheritanceEdges(inheritanceEdges);

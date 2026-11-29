@@ -159,6 +159,26 @@ describe('spec-12 MCP protocol conformance (via SDK Client over stdio)', () => {
     expect(text).toMatch(/call "get_subgraph" again, for example with: \{.*"functionName":"example"/);
   });
 
+  // #810: a plain \`{ error }\` result (no structured notReady) is an error too.
+  it('returns plain handler errors and text-tool not-ready answers as isError results', async () => {
+    if (guard()) return;
+    const dir = mkdtempSync(join(tmpdir(), 'openlore-plain-error-'));
+    try {
+      // get_spec answers a missing domain with a plain { error }, no notReady field.
+      const spec = await client!.callTool({ name: 'get_spec', arguments: { directory: dir, domain: 'nope' } });
+      const specText = (spec.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n');
+      expect(specText).toMatch(/"error":/);
+      expect(specText).not.toMatch(/notReady/);
+      expect(spec.isError).toBe(true);
+      // get_signatures used to answer an unanalyzed repository with bare text.
+      const sigs = await client!.callTool({ name: 'get_signatures', arguments: { directory: dir } });
+      expect((sigs.content as Array<{ text?: string }>)[0]?.text).toMatch(/"notReady":\s*true/);
+      expect(sigs.isError).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('returns an unknown tool as an isError result (documented posture), not a crash', async () => {
     if (guard()) return;
     const res = await client!.callTool({ name: 'definitely_not_a_real_tool', arguments: { directory: REPO_ROOT } });
@@ -354,11 +374,14 @@ describe('spec — lean default surface + breadth pointer (via SDK Client over s
       expect(alias.isError).toBe(true);
       expect((alias.content as Array<{ text?: string }>)[0]?.text).toMatch(/get_ui_component_inventory.*substrate.*full/i);
 
-      // A member still reaches its handler. An unanalyzed temp repo returns a
-      // structured domain error, not the preset boundary error.
+      // A member still reaches its handler. An unanalyzed temp repo returns the
+      // not-ready conclusion as an isError result (#810), not the preset boundary error.
       const member = await c.callTool({ name: 'orient', arguments: { directory: dir, task: 'anything' } });
-      expect(member.isError).toBeFalsy();
-      expect((member.content as Array<{ text?: string }>)[0]?.text).not.toMatch(/not available in the active/i);
+      const memberText = (member.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n');
+      expect(memberText).not.toMatch(/not available in the active/i);
+      expect(member.isError).toBe(true);
+      expect(memberText).toMatch(/"notReady":\s*true/);
+      expect(memberText).toMatch(/"remedy":/);
     } finally {
       await c.close();
       rmSync(dir, { recursive: true, force: true });
@@ -498,13 +521,10 @@ describe('spec — lean default surface + breadth pointer (via SDK Client over s
     expect(existsSync(MCP_BIN), 'run `npm run build` before the MCP boundary suite').toBe(true);
     const dir = mkdtempSync(join(tmpdir(), 'openlore-preset-fallback-'));
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
-    const daemon = await startServe({
-      directory: dir,
-      port: '0',
-      watch: false,
-      preset: 'navigation',
-      idleTimeout: '0.03', // 1.8s
-    });
+    // The MCP session starts (a cold Node process) BEFORE the daemon: the daemon's idle clock runs
+    // from its own start, and a slow runner's cold start inside that 1.8 s window let it idle out
+    // before any request (a flake: the exit spy fired with no eviction at all). The session finds
+    // the daemon per call, so the order changes nothing else.
     const t = new StdioClientTransport({
       command: 'node',
       args: [MCP_BIN, 'mcp', '--preset', 'full', '--no-watch-auto'],
@@ -512,6 +532,13 @@ describe('spec — lean default surface + breadth pointer (via SDK Client over s
     });
     const c = new Client({ name: 'preset-fallback-probe', version: '1.0.0' });
     await c.connect(t);
+    const daemon = await startServe({
+      directory: dir,
+      port: '0',
+      watch: false,
+      preset: 'navigation',
+      idleTimeout: '0.03', // 1.8s
+    });
     try {
       // The narrow daemon returns 403; the wider MCP session is authorized and
       // executes this call locally without evicting the live endpoint.
@@ -523,7 +550,9 @@ describe('spec — lean default surface + breadth pointer (via SDK Client over s
         name: 'orient',
         arguments: { directory: dir, task: 'retain shared daemon' },
       });
-      expect(member.isError).toBeFalsy();
+      // `dir` is unanalyzed, so orient answers with the not-ready conclusion (#810).
+      expect(member.isError).toBe(true);
+      expect((member.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n')).toMatch(/"notReady":\s*true/);
       await new Promise((resolve) => setTimeout(resolve, 1000));
 
       // If the 403 had evicted the endpoint, orient would run locally and the

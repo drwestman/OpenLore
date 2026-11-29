@@ -42,6 +42,7 @@ const SRC = join(REPO_ROOT, 'src');
 const EXEMPT: { file: string; line: number; why: string }[] = [
   { file: 'src/core/configuration/inspect.ts', line: 514, why: 'validated loopback http:// daemon descriptor; observational health only' },
   { file: 'src/core/configuration/observe.ts', line: 40, why: 'validated loopback http:// daemon descriptor; observational policy health only' },
+  { file: 'src/core/services/file-briefing-fixture.ts', line: 94, why: 'fixture source text written into a temporary test repository; not a request this module makes' },
   { file: 'src/core/services/serve-client.ts', line: 97, why: 'loopback http:// health probe' },
   { file: 'src/core/services/serve-client.ts', line: 194, why: 'loopback http:// daemon call' },
   { file: 'src/cli/commands/serve.ts', line: 348, why: 'loopback http:// health and compatibility probe' },
@@ -50,7 +51,7 @@ const EXEMPT: { file: string; line: number; why: string }[] = [
   { file: 'src/api/health.ts', line: 115, why: 'loopback http:// watcher-state probe of an announced daemon' },
   { file: 'src/pi/extension.ts', line: 777, why: 'loopback http:// health probe' },
   { file: 'src/pi/extension.ts', line: 1117, why: 'loopback http:// daemon call' },
-  { file: 'src/pi/extension.ts', line: 2577, why: 'loopback http:// health probe' },
+  { file: 'src/pi/extension.ts', line: 2578, why: 'loopback http:// health probe' },
   {
     file: 'src/pi/extension.ts',
     line: 346,

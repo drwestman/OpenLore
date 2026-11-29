@@ -17,7 +17,8 @@ import {
   CLONE_MEMBERS_SHOWN,
   INVENTORY_ITEMS_SHOWN,
 } from '../../utils/capped-list.js';
-import { mkdir, readFile, open as openFile } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
+import { mkdir, readFile, realpath, stat, open as openFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { openBuildProgress, reportBuildPhase, reportFileDone } from '../../core/services/build-progress.js';
@@ -33,13 +34,14 @@ import {
   ARTIFACT_REFACTOR_PRIORITIES,
   ARTIFACT_REPO_STRUCTURE,
   ARTIFACT_LLM_CONTEXT,
+  ARTIFACT_SLIM_DIGEST,
   ARTIFACT_DEPENDENCY_GRAPH,
   DEFAULT_MAX_FILES,
   OPENLORE_ANALYSIS_REL_PATH,
   OPENLORE_CONFIG_REL_PATH,
 } from '../../constants.js';
 import type { AnalyzeOptions, OpenLoreConfig } from '../../types/index.js';
-import { readOpenLoreConfig } from '../../core/services/config-manager.js';
+import { readOpenLoreConfig, retargetPrimaryConfigRoot } from '../../core/services/config-manager.js';
 import type { RepositoryMap } from '../../core/analyzer/repository-mapper.js';
 import type { CloneGroup, CloneInstance } from '../../core/analyzer/duplicate-detector.js';
 import type { DependencyGraphResult } from '../../core/analyzer/dependency-graph.js';
@@ -49,7 +51,7 @@ import {
   buildArchitectureOverview,
   writeArchitectureMd,
 } from '../../core/analyzer/architecture-writer.js';
-import { generateCodebaseDigest } from '../../core/analyzer/codebase-digest.js';
+import { ensureSlimDigestCurrent, generateCodebaseDigest } from '../../core/analyzer/codebase-digest.js';
 import { generateAiConfigs, AI_TOOL_TARGETS, type AiTool, type AiConfigResult } from '../../core/analyzer/ai-config-generator.js';
 import {
   acquireAnalysisOwnership,
@@ -103,6 +105,8 @@ interface ExtendedAnalyzeOptions extends AnalyzeOptions {
   freshSpecDirectory?: boolean;
   /** Follow an analysis another process already owns instead of exiting. */
   wait?: boolean;
+  /** Repository to analyze (default: current directory). */
+  directory?: string;
   /** Repeatable workspace package names to recompute against the retained graph. */
   shard?: string[];
   /**
@@ -201,6 +205,17 @@ export async function readPublishedStoreFault(outputPath: string): Promise<strin
 export interface CycleReport {
   size?: number;
   participants?: Array<{ function: string; file: string }>;
+}
+
+/**
+ * The one agent-setup line `openlore analyze` prints after the digest
+ * (change: trim-standing-agent-instructions). It names `openlore install`, which wires the
+ * hooks and the MCP server, and the full digest's path. It no longer prints a tool table:
+ * each tool's description says when to use it.
+ */
+export function agentSetupTip(outputDir: string): string {
+  const dir = outputDir.endsWith('/') || outputDir.endsWith('\\') ? outputDir : `${outputDir}/`;
+  return `  Agent setup: run \`openlore install\`. A task that needs the full repository digest can read ${dir}CODEBASE.md.`;
 }
 
 /**
@@ -363,6 +378,7 @@ export async function runAnalysis(
 
 export const analyzeCommand = new Command('analyze')
   .description('Run static analysis on the codebase (no LLM required)')
+  .option('--directory <path>', 'Repository to analyze (default: current directory)')
   .option(
     '--output <path>',
     'Directory to write analysis results',
@@ -463,8 +479,17 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
   )
   .action(async (options: Partial<ExtendedAnalyzeOptions>) => {
     const startTime = Date.now();
-    const rootPath = process.cwd();
-
+    // Canonical like `process.cwd()` (which the OS reports resolved, e.g. /private/tmp on macOS),
+    // so `--directory` and a run from inside the repo name it the same way in the ownership lock.
+    const requested = options.directory === undefined ? undefined : resolve(options.directory);
+    const rootPath = requested === undefined
+      ? process.cwd()
+      : await realpath(requested).then(async (p) => ((await stat(p)).isDirectory() ? p : null), () => null);
+    if (rootPath === null) {
+      logger.error(`--directory is not a directory: ${safe(requested ?? '')}`);
+      process.exitCode = 1;
+      return;
+    }
     const opts: ExtendedAnalyzeOptions = {
       output: options.output ?? `${OPENLORE_ANALYSIS_REL_PATH}/`,
       maxFiles: typeof options.maxFiles === 'string'
@@ -496,6 +521,8 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
       return;
     }
 
+    // Global --config is keyed to cwd when it is parsed; point it at the repository analyzed.
+    const restoreConfigRoot = retargetPrimaryConfigRoot(rootPath);
     try {
       // ========================================================================
       // PHASE 1: VALIDATION
@@ -643,6 +670,12 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
               opts.wait ?? false,
             );
 
+            // The digests are written only by a full run, so an index built before the slim digest
+            // existed (or by an older format of it) would never get one while the source stays
+            // unchanged. Rebuild both from the cached analysis when the slim one is not current
+            // (change: adopt-agent-context-interop). Same inputs, so CODEBASE.md is unchanged.
+            await ensureSlimDigestCurrent(llmContext, { rootPath, outputDir: outputPath, repoStructure, openspecPath: openloreConfig.openspecPath });
+
             // If --ai-configs is requested, generate them even from cached analysis
             if (opts.aiConfigs) {
               let selectedTools: AiTool[] | undefined;
@@ -664,6 +697,7 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
                   analysisDir: opts.output.replace(/\/$/, ''),
                   projectName: repoStructure.projectName ?? 'project',
                   tools: selectedTools,
+                  slimDigestDelivered: await (await import('./slim-digest-delivery.js')).slimDigestReachesAgent(rootPath),
                 });
                 logger.blank();
                 console.log('  Agent config files:');
@@ -695,10 +729,18 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
       // Repository-scoped single flight. A second analysis — from any frontend —
       // must not duplicate the work already under way; it either reports the live
       // owner and exits, or (with --wait) follows it to completion.
-      const ownership = await acquireAnalysisOwnership(rootPath, outputPath, {
+      let ownership = await acquireAnalysisOwnership(rootPath, outputPath, {
         wait: options.wait === true,
         stage: 'starting',
       });
+      // The previous analysis died before finishing (killed, out of memory). Its lock is
+      // reclaimed once its heartbeat goes stale, so wait for that and start over, instead of
+      // exiting and leaving the restart to whoever runs this command (#809).
+      const deadOwner = ownership.state === 'in-progress' ? ownership.owner : null;
+      if (deadOwner && deadOwner.repository === rootPath && !isProcessAlive(deadOwner.pid)) {
+        logger.info('Analysis', `A previous analysis (pid ${deadOwner.pid}) stopped before finishing; starting over once its lock is released.`);
+        ownership = await acquireAnalysisOwnership(rootPath, outputPath, { wait: true, stage: 'starting' });
+      }
       if (ownership.state === 'in-progress') {
         await reportActiveAnalysis(ownership, outputPath);
         process.exitCode = 1;
@@ -985,6 +1027,7 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
             analysisDir: opts.output.replace(/\/$/, ''),
             projectName: result.repoMap.metadata.projectName,
             tools: selectedTools,
+            slimDigestDelivered: await (await import('./slim-digest-delivery.js')).slimDigestReachesAgent(rootPath),
           });
         }
       }
@@ -1027,25 +1070,20 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
         console.log(`    ${digestWritten ? '├─' : '└─'} ${safe(opts.output)}SUMMARY.md`);
       }
       if (digestWritten) {
-        console.log(`    └─ ${safe(opts.output)}CODEBASE.md`);
+        // The slim digest can fail on its own (CODEBASE.md is still written): list only what exists.
+        let slimWritten = false;
+        try { slimWritten = lstatSync(join(outputPath, ARTIFACT_SLIM_DIGEST)).isFile(); } catch { /* absent */ }
+        if (slimWritten) {
+          console.log(`    ├─ ${safe(opts.output)}CODEBASE.md`);
+          console.log(`    └─ ${safe(opts.output)}CODEBASE.slim.md`);
+        } else {
+          console.log(`    └─ ${safe(opts.output)}CODEBASE.md`);
+        }
         // Agent-onboarding tip — skipped when `openlore install` runs analyze
         // (install wires CLAUDE.md/.mcp.json/hooks itself, so this would contradict it).
         if (!options.embedded) {
           console.log('');
-          console.log('  Agent setup (one-time):');
-          console.log(`    Add to your CLAUDE.md or .clinerules:`);
-          console.log('');
-          console.log(`    @.openlore/analysis/CODEBASE.md`);
-          console.log('');
-          console.log('    ## openlore MCP tools — when to use them');
-          console.log('    | Situation                                       | Tool                              |');
-          console.log('    |-------------------------------------------------|-----------------------------------|');
-          console.log("    | Don't know which file/function handles a concept | search_code                      |");
-          console.log('    | Need call topology across many files            | get_subgraph / analyze_impact     |');
-          console.log('    | Starting a new task on an unfamiliar codebase   | orient                            |');
-          console.log('    | Planning where to add a feature                 | suggest_insertion_points          |');
-          console.log('    | Checking if code still matches spec             | check_spec_drift                  |');
-          console.log('    | Finding spec requirements by meaning            | search_specs                      |');
+          console.log(agentSetupTip(safe(opts.output)));
         }
       }
       // "Agent config files" is install's concern; skip it on the embedded path so a
@@ -1099,6 +1137,8 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
         console.error(error);
       }
       process.exitCode = 1;
+    } finally {
+      restoreConfigRoot();
     }
   });
 

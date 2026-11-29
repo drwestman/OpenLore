@@ -11,7 +11,8 @@ import { join } from 'node:path';
 const stdin = vi.hoisted(() => ({ raw: '' }));
 vi.mock('../../utils/stdin.js', () => ({ readStdin: async () => stdin.raw }));
 
-import { injectOutput } from './orient.js';
+import { injectOutput, recordPromptDelivery } from './orient.js';
+import { readSession } from '../../core/services/hook-session.js';
 import { pointerLineFor, SILENCE_CONTRACT_LINE } from './orient-inject-render.js';
 
 const NO_GRAPH = pointerLineFor('no-graph');
@@ -76,3 +77,33 @@ describe('the silence contract, once per session (change: anchor-gated-prompt-br
   });
 });
 
+
+describe('the printed briefing is recorded for evidence yield (change: add-pushed-evidence-yield)', () => {
+  it('records each line under the session, and nothing without a session or a line', async () => {
+    const line = { kind: 'briefing-function' as const, files: ['f.ts'], symbols: [{ name: 'f', file: 'f.ts' }] };
+    await recordPromptDelivery(root, { pushed: [line] });
+    await recordPromptDelivery(root, { sessionId: 's1', pushed: [] });
+    expect(readSession(root, 's1').pushed).toBeUndefined();
+    await recordPromptDelivery(root, { sessionId: 's1', pushed: [line] });
+    expect(Object.values(readSession(root, 's1').pushed ?? {})).toMatchObject([{ moment: 'prompt-submitted', ...line }]);
+  });
+
+  it('injectOutput hands the session id to the caller, which records only after printing', async () => {
+    prompt('s9');
+    const delivery = { pushed: [] };
+    await injectOutput(root, undefined, undefined, false, undefined, delivery);
+    expect(delivery).toEqual({ sessionId: 's9', pushed: [] });
+  });
+});
+
+describe('the session record starts at the first prompt (change: add-first-touch-file-briefing)', () => {
+  it('a prompt with a session id stamps startedAt once, so tools served from then on are the session\'s', async () => {
+    prompt('s-start');
+    await injectOutput(root, undefined);
+    const first = readSession(root, 's-start').startedAt;
+    expect(Number.isFinite(Date.parse(first!))).toBe(true);
+    await new Promise(r => setTimeout(r, 5));
+    await injectOutput(root, undefined);
+    expect(readSession(root, 's-start').startedAt).toBe(first);
+  });
+});

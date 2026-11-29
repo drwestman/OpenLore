@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analyzeCommand, defaultSpecsDir, formatIndexedFunctionPopulation, formatSpecIndexFailure, runAnalysis } from './analyze.js';
+import { agentSetupTip, analyzeCommand, defaultSpecsDir, formatIndexedFunctionPopulation, formatSpecIndexFailure, runAnalysis } from './analyze.js';
 import { ARTIFACT_FINGERPRINT } from '../../constants.js';
 
 // ============================================================================
@@ -29,6 +29,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     access:    vi.fn().mockResolvedValue(undefined),
     stat:      vi.fn().mockResolvedValue({ mtime: new Date() }),
+    realpath:  vi.fn(actual.realpath),
     mkdir:     vi.fn().mockResolvedValue(undefined),
     readFile:  vi.fn().mockResolvedValue('{}'),
     writeFile: vi.fn().mockResolvedValue(undefined),
@@ -142,6 +143,7 @@ vi.mock('../../core/analyzer/ai-config-generator.js', () => ({
 
 vi.mock('../../core/services/config-manager.js', () => ({
   readOpenLoreConfig: vi.fn(),
+  retargetPrimaryConfigRoot: vi.fn(() => () => {}),
 }));
 
 vi.mock('../../core/decisions/atomic-store.js', async (orig) => {
@@ -416,6 +418,20 @@ describe('analyze command', () => {
     });
   });
 
+  describe('agent setup tip (change: trim-standing-agent-instructions)', () => {
+    it('is one line that names install and the digest path, with no tool table', () => {
+      const tip = agentSetupTip('.openlore/analysis/');
+      expect(tip.split('\n')).toHaveLength(1);
+      expect(tip).toContain('openlore install');
+      expect(tip).toContain('.openlore/analysis/CODEBASE.md');
+      expect(tip).not.toMatch(/\|/);
+      expect(agentSetupTip('build/out')).toContain('build/out/CODEBASE.md');
+      for (const tool of ['search_code', 'get_subgraph', 'orient', 'suggest_insertion_points', 'check_spec_drift', 'search_specs']) {
+        expect(tip).not.toContain(tool);
+      }
+    });
+  });
+
   describe('runAnalysis function', () => {
     it('should be exported', () => {
       expect(runAnalysis).toBeDefined();
@@ -663,6 +679,33 @@ describe('analyze command', () => {
 
       await analyzeCommand.parseAsync([], { from: 'user' });
 
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('--directory analyzes that repository instead of the current directory', async () => {
+      const cfgMod = await import('../../core/services/config-manager.js');
+      const fsMod = await import('node:fs/promises');
+      // The OS-canonical spelling is what a run from inside the repo sees as cwd.
+      const other = resolve('/other/repo');
+      vi.mocked(fsMod.realpath as any).mockImplementationOnce(async () => other);
+      mockStat.mockResolvedValue({ isDirectory: () => true });
+      mockReadOpenLoreConfig.mockResolvedValue(null);
+
+      await analyzeCommand.parseAsync(['--directory', resolve('/link/to/repo')], { from: 'user' });
+
+      expect(mockReadOpenLoreConfig).toHaveBeenCalledWith(other);
+      expect(vi.mocked(cfgMod.retargetPrimaryConfigRoot)).toHaveBeenCalledWith(other);
+    });
+
+    it('--directory that is not a directory fails before reading any config', async () => {
+      const loggerMod = await import('../../utils/logger.js');
+      const fsMod = await import('node:fs/promises');
+      vi.mocked(fsMod.realpath as any).mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+
+      await analyzeCommand.parseAsync(['--directory', resolve('/missing')], { from: 'user' });
+
+      expect(vi.mocked(loggerMod.logger.error)).toHaveBeenCalledWith(expect.stringContaining('--directory is not a directory'));
+      expect(mockReadOpenLoreConfig).not.toHaveBeenCalled();
       expect(process.exitCode).toBe(1);
     });
 

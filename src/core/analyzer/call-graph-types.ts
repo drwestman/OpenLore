@@ -235,7 +235,12 @@ export type AmbiguousStrategy =
    * candidates the resolver declined to bind, so removing the former false edges cannot promote
    * any of them to confidently dead.
    */
-  | 'cha_receiver_outside_repo';
+  | 'cha_receiver_outside_repo'
+  /**
+   * A foreign call whose name two or more cross-language bindings declare (change:
+   * add-ffi-boundary-edges): no edge is made, and every candidate stays possibly live.
+   */
+  | 'ffi';
 
 /**
  * A call site the resolution ladder refused to bind because more than one candidate
@@ -499,6 +504,16 @@ export type FileExtractResult = {
   receiverFields?: ReceiverFieldFact[];
   /** Unresolved handler references are resolved only after all repository nodes exist. */
   dynamicDispatch?: DynamicDispatchFacts;
+  /**
+   * Log and error message templates (change: add-log-anchor-conclusions): ordered constant parts,
+   * lines, and enclosing symbol of each logging call and thrown/raised literal message. Plain data.
+   */
+  logTemplates?: import('./log-template-extractor.js').FileLogTemplates;
+  /**
+   * Declared cross-language bindings and computed foreign names (change: add-ffi-boundary-edges).
+   * Plain data; the join runs after Pass-2 resolution over every file's bindings.
+   */
+  ffi?: import('./ffi-bindings.js').FileFfiFacts;
   /** Plain outbound HTTP call-site facts, reused by Pass 2 without reparsing the file. */
   httpCalls?: Array<{
     file: string;
@@ -519,6 +534,12 @@ export type FileExtractResult = {
    * only for an extraction run inside `withContentHashes`; never produced by analyze, never cached.
    */
   contentHashes?: FileContentHashes;
+  /**
+   * The fact skeleton of the file's parse tree (change: add-incremental-early-cutoff), present only
+   * for a file the caller flagged with `factSkeleton`. Input to the fact digest; the build strips it
+   * before the facts are memoized or merged, so it never reaches the graph or the Pass-1 memo.
+   */
+  factSkeleton?: string;
   /** Plain-data receipt that survives the worker-thread structured-clone boundary. */
   grammarUnavailable?: Omit<GrammarUnavailableBoundary, 'fileCount'>;
   /** Multiple unavailable parser lanes, used by mixed-language script containers. */
@@ -576,6 +597,18 @@ export interface CallGraphResult {
    * carried into {@link SerializedCallGraph} and never a node or an edge.
    */
   dynamicBoundaryByFile?: Map<string, FileDynamicBoundary>;
+  /**
+   * Log and error message templates per file (change: add-log-anchor-conclusions), and how many
+   * files of a template language Pass 1 walked. Transient build-time data: written to
+   * `log-templates.json` by the artifact generator, never carried into {@link SerializedCallGraph}.
+   */
+  logTemplatesByFile?: Map<string, import('./log-template-extractor.js').FileLogTemplates & { language: string }>;
+  /**
+   * Cross-language binding facts per file (change: add-ffi-boundary-edges): the declared bindings and
+   * computed foreign-name sites. Transient build-time data, written to `ffi-bindings.json`.
+   */
+  ffiByFile?: Map<string, import('./ffi-bindings.js').FileFfiFacts>;
+  logTemplateFilesScanned?: Record<string, number>;
   /** Optional HTTP client projection failures. The primary graph parse may still
    * be healthy, so these are disclosed separately from whole-file parse health. */
   httpClientDegradations?: Array<{

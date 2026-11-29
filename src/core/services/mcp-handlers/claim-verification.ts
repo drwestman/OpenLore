@@ -8,7 +8,8 @@
  * checked-or-flagged, and makes the agent's output auditable.
  *
  *   claim   = { kind: 'calls'|'reaches'|'dead'|'impacts'|'safe-to-change'|'decision-current'
- *              |'decision-governed'|'endpoint-implemented'|'endpoint-consumed'|'lease-current'|'tested', subject, object? }
+ *              |'decision-governed'|'endpoint-implemented'|'endpoint-consumed'|'lease-current'|'tested'
+ *              |'log-origin', subject, object? }
  *   verdict = { verdict: 'confirmed'|'refuted'|'unverifiable', reason, receipt?, confidenceBoundary }
  *
  * Every verdict is a deterministic computation, never an LLM judgement and never a
@@ -73,13 +74,13 @@ import { symbolTestEvidence } from '../../analyzer/test-evidence.js';
 import type { GroundingCertificate, StructuralAnchor, PendingDecision } from '../../../types/index.js';
 
 export type ClaimKind = 'calls' | 'reaches' | 'dead' | 'impacts' | 'safe-to-change' | 'decision-current'
-  | 'decision-governed' | 'endpoint-implemented' | 'endpoint-consumed' | 'lease-current' | 'tested';
+  | 'decision-governed' | 'endpoint-implemented' | 'endpoint-consumed' | 'lease-current' | 'tested' | 'log-origin';
 const CLAIM_KINDS: ReadonlySet<string> = new Set<ClaimKind>([
   'calls', 'reaches', 'dead', 'impacts', 'safe-to-change', 'decision-current',
-  'decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current', 'tested',
+  'decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current', 'tested', 'log-origin',
 ]);
 /** Kinds over contracts and governance, evaluated in `claim-kinds-graph.ts` (change: add-graph-claim-kinds). */
-const GRAPH_KINDS: ReadonlySet<ClaimKind> = new Set<ClaimKind>(['decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current']);
+const GRAPH_KINDS: ReadonlySet<ClaimKind> = new Set<ClaimKind>(['decision-governed', 'endpoint-implemented', 'endpoint-consumed', 'lease-current', 'log-origin']);
 /** Kinds that relate two symbols and so require an `object`. */
 const RELATIONAL_KINDS: ReadonlySet<ClaimKind> = new Set<ClaimKind>(['calls', 'reaches', 'impacts']);
 /** Kinds verified against the decision store rather than the call graph. */
@@ -241,7 +242,7 @@ function reachWithPath(
 }
 
 const SYNTH_DISPATCH_DETAIL =
-  'reached only through synthesized dynamic-dispatch edges (callback/event/route/message or class-hierarchy ' +
+  'reached only through synthesized dynamic-dispatch edges (callback/event/route/message, class-hierarchy, or cross-language binding ' +
   'dispatch), whose true target is not statically guaranteed — so static reachability cannot decide this ' +
   'claim. Read the source or run the code to confirm.';
 
@@ -729,7 +730,7 @@ export async function handleVerifyClaim(input: VerifyClaimInput): Promise<unknow
   }
   if (GRAPH_KINDS.has(input.kind)) {
     const { verifyGraphClaim } = await import('./claim-kinds-graph.js');
-    return verifyGraphClaim(absDir, input.kind as 'decision-governed' | 'endpoint-implemented' | 'endpoint-consumed' | 'lease-current', input.subject.trim());
+    return verifyGraphClaim(absDir, input.kind as 'decision-governed' | 'endpoint-implemented' | 'endpoint-consumed' | 'lease-current' | 'log-origin', input.subject.trim());
   }
 
   const needsObject = RELATIONAL_KINDS.has(input.kind);
@@ -823,6 +824,24 @@ export async function handleVerifyClaim(input: VerifyClaimInput): Promise<unknow
           ? `"${subject.name}" cannot be verified ${input.kind === 'dead' ? 'dead' : 'safe to change'}: `
             + `${qualificationReason(hit)}.`
           : `${result.reason} It is also bounded by ${qualificationReason(hit)}.`,
+        extraCrossings: [...(result.extraCrossings ?? []), crossing],
+      };
+    }
+  }
+
+  // A cross-language binding (change: add-ffi-boundary-edges): a declared binding is called from
+  // another language, possibly outside this repository; a computed foreign name may reach an exported
+  // function with no edge. Either way "no caller" is not established.
+  if ((input.kind === 'dead' || input.kind === 'safe-to-change') && result.verdict !== 'refuted') {
+    const { loadFfiIndex, ffiCrossingFor } = await import('./ffi-disclosure.js');
+    const crossing = ffiCrossingFor(await loadFfiIndex(absDir), subject);
+    if (crossing) {
+      result = {
+        ...result,
+        verdict: 'unverifiable',
+        reason: result.verdict === 'confirmed'
+          ? `"${subject.name}" cannot be verified ${input.kind === 'dead' ? 'dead' : 'safe to change'}: ${crossing.detail}`
+          : `${result.reason} ${crossing.detail}`,
         extraCrossings: [...(result.extraCrossings ?? []), crossing],
       };
     }

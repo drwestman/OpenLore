@@ -19,8 +19,12 @@
  */
 
 import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { OPENLORE_ANALYSIS_REL_PATH } from '../../constants.js';
+import { ARTIFACT_LLM_CONTEXT, ARTIFACT_SLIM_DIGEST, OPENLORE_ANALYSIS_REL_PATH } from '../../constants.js';
+import { isWellFormedSlimDigest } from '../../core/analyzer/codebase-digest.js';
+import { readAnalysisContentProvenance } from '../../core/services/served-content.js';
+import { readFileConfined } from '../../utils/path-confinement.js';
 import { handleOrient } from '../../core/services/mcp-handlers/orient.js';
 import { presetToolNames, resolveUserScopePreset, resolveWiredPreset } from '../../core/services/wired-preset.js';
 import { readOpenLoreConfig } from '../../core/services/config-manager.js';
@@ -38,6 +42,7 @@ import {
   resolveInjectionConfig,
   evaluateRelevanceGate,
   renderInjectionBlock,
+  type BriefingPushed,
   type LeanOrientResult,
   type RelevanceGateEvaluation,
   type WithholdReason,
@@ -60,6 +65,7 @@ export {
   renderInjectionBlock,
 } from './orient-inject-render.js';
 export type {
+  BriefingPushed,
   ResolvedInjectionConfig,
   LeanOrientResult,
   RelevanceGateEvaluation,
@@ -106,6 +112,110 @@ export async function buildProposalOnlyInjection(directory: string, prompt: stri
   return proposalContextForPrompt(prompt) ?? '';
 }
 
+export { isWellFormedSlimDigest };
+
+/**
+ * The slim digest to print at the prompt-submitted moment, with its content hash and the injection
+ * token budget it must share with the task block; `undefined` when injection is off, there is no
+ * index, or the file is absent, unreadable, a symlink, or not in the shape `openlore analyze`
+ * writes. Never throws.
+ */
+export async function readSlimDigest(directory: string): Promise<{ text: string; hash: string; tokenBudget: number } | undefined> {
+  try {
+    // The same fallback as `buildInjection`: an unreadable config means the defaults.
+    let cfg: ReturnType<typeof resolveInjectionConfig>;
+    try { cfg = resolveInjectionConfig((await readOpenLoreConfig(directory))?.contextInjection); } catch { cfg = INJECTION_DEFAULTS; }
+    if (cfg.mode === 'off') return undefined;
+    const analysisDir = join(directory, OPENLORE_ANALYSIS_REL_PATH);
+    // No index on this machine, no digest: its facts would be stated as current while nothing here
+    // computed them (a committed file, or one left after the index was removed).
+    if (!existsSync(join(analysisDir, ARTIFACT_LLM_CONTEXT)) || !existsSync(join(analysisDir, ARTIFACT_SLIM_DIGEST))) return undefined;
+    // An index imported from a bundle was not computed here; its digest is not stated as source-derived.
+    if (await readAnalysisContentProvenance(directory) !== 'source-derived') return undefined;
+    const raw = await readFileConfined(analysisDir, ARTIFACT_SLIM_DIGEST, 16_384, true, true);
+    if (!isWellFormedSlimDigest(raw)) return undefined;
+    const text = raw.replace(/\n$/, '');
+    // Keyed on what it names, not its numbers: the agent's own edits change the counts, and that
+    // is not news worth reprinting the digest for. A new top function, language, or intent is.
+    const named = text.replace(/<<<OPENLORE_DATA_[0-9a-f]{8}>>>/g, '<<<FRAME>>>').replace(/[0-9]+/g, '#');
+    const hash = createHash('sha256').update(named).digest('hex').slice(0, 16);
+    return { text, hash, tokenBudget: cfg.tokenBudget };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * How long the first prompt waits for the catch-up's worker. The moment as a whole has 3 s, and the
+ * index bootstrap, the digest, and the record writes share it.
+ */
+export const CATCH_UP_WAIT_MS = 1_500;
+
+/** The notice that marks the catch-up as given in a session. */
+export const CATCH_UP_NOTICE = 'session-catch-up';
+
+/**
+ * The catch-up since the previous session (change: add-session-catch-up-briefing) for a prompt of
+ * session `sessionId`, with the token budget it shares:
+ *   - `undefined` when there is nothing to print or decide now: injection off, no session id, the
+ *     catch-up already given, or its worker still running (a later prompt prints it);
+ *   - `{ lines }` when it is settled for this session: the worker's lines (possibly none), or none
+ *     because there is no previous session or the worker did not come back.
+ * The first prompt starts the worker and waits up to `waitMs` for it, without blocking; a later
+ * prompt only looks for its result. Never throws.
+ */
+export async function buildCatchUp(
+  directory: string,
+  sessionId: string | undefined,
+  waitMs = CATCH_UP_WAIT_MS,
+): Promise<{ lines: string[]; tokenBudget: number } | undefined> {
+  if (!sessionId) return undefined;
+  try {
+    let cfg: ReturnType<typeof resolveInjectionConfig>;
+    try { cfg = resolveInjectionConfig((await readOpenLoreConfig(directory))?.contextInjection); } catch { cfg = INJECTION_DEFAULTS; }
+    if (cfg.mode === 'off') return undefined;
+    const { currentHead, findingIdentity, ledgerSize, previousSessionMark, readSession, wasShown } = await import('../../core/services/hook-session.js');
+    if (wasShown(readSession(directory, sessionId), findingIdentity('notice', CATCH_UP_NOTICE).identity, 'agent')) return undefined;
+    const worker = await import('../../core/services/session-catch-up-worker.js');
+    const { start, result } = worker.catchUpPaths(directory, sessionId);
+    const settled = (lines: string[]) => ({ lines, tokenBudget: cfg.tokenBudget });
+    // Only the prompt that starts the worker waits for it; a later prompt only looks for its result.
+    let wait = 0;
+    if (worker.startMarkerAge(start) === undefined) {
+      // Read before this invocation writes the session record.
+      const mark = previousSessionMark(directory, sessionId);
+      if (!mark?.head) return settled([]);
+      // Nothing moved since then (no commit, no decision): there is nothing to rank. No worker.
+      if (await currentHead(directory) === mark.head && ledgerSize(directory) === mark.ledgerBytes) return settled([]);
+      // False when another hook of this session claimed it first: then this one only looks.
+      if (worker.startCatchUpWorker(directory, sessionId, mark)) wait = waitMs;
+    }
+    const deadline = Date.now() + wait;
+    for (;;) {
+      const lines = worker.readCatchUpResult(result);
+      if (lines) {
+        const { withLivePeers } = await import('../../core/services/session-catch-up.js');
+        return settled(await withLivePeers(directory, lines));
+      }
+      const age = worker.startMarkerAge(start);
+      // No marker (nothing could be started), or a worker that never came back: settled, silent.
+      if (age === undefined || age > worker.CATCH_UP_WORKER_STALE_MS) return settled([]);
+      if (Date.now() >= deadline) return undefined;
+      await new Promise(r => setTimeout(r, 50));
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What the prompt-submitted moment's log origins need from the caller (change:
+ * add-log-anchor-conclusions): the session, whose already-stated origins are not stated again, and
+ * a list that collects the identities of the origins this block states. The caller marks them shown
+ * only once the block is printed ({@link markOriginsShown}).
+ */
+export interface LogOriginDelivery { sessionId?: string; shown: Array<{ identity: string; subject: string }> }
+
 /**
  * Top-level injection builder. Returns the string to emit on stdout:
  *   - '' when injection is disabled (`mode: "off"`) — the caller emits nothing,
@@ -126,20 +236,97 @@ export async function buildInjection(
   directory: string,
   prompt: string,
   onGateEvaluation?: (evaluation: RelevanceGateEvaluation) => void,
+  pushed?: BriefingPushed[],
+  /** `false`: no log origins (a sub-agent's task). Otherwise they are added, deduped by `sessionId`. */
+  logOrigins?: LogOriginDelivery | false,
 ): Promise<string> {
-  // A propose prompt keeps its normal task orientation; the proposal instruction is appended.
-  const [task, proposal] = await Promise.all([
-    buildTaskInjection(directory, prompt, onGateEvaluation),
+  // A propose prompt keeps its normal task orientation; the proposal instruction is appended. The
+  // log origins are looked up beside the task block, so they do not lengthen the moment.
+  const [taskBlock, proposal, origins] = await Promise.all([
+    buildTaskInjection(directory, prompt, onGateEvaluation, pushed),
     buildProposalOnlyInjection(directory, prompt),
+    logOrigins === false ? Promise.resolve(undefined) : promptOrigins(directory, prompt),
   ]);
+  const task = origins ? await withLogOrigins(directory, taskBlock, origins.statements, origins.tokenBudget, pushed, logOrigins || undefined) : taskBlock;
   if (!proposal) return task;
   return task ? `${task}\n\n${proposal}` : proposal;
+}
+
+type OriginStatements = Awaited<ReturnType<typeof import('../../core/services/log-origin.js').originStatements>>;
+
+/**
+ * The origins of the prompt's log lines, with the token budget they share; undefined when injection
+ * is off, the prompt is a harness notice, or nothing matched. Never throws.
+ */
+async function promptOrigins(directory: string, prompt: string): Promise<{ statements: OriginStatements; tokenBudget: number } | undefined> {
+  try {
+    const task = prompt.trim();
+    if (!task || isHarnessEvent(task)) return undefined;
+    let cfg: ReturnType<typeof resolveInjectionConfig>;
+    try { cfg = resolveInjectionConfig((await readOpenLoreConfig(directory))?.contextInjection); } catch { cfg = INJECTION_DEFAULTS; }
+    if (cfg.mode === 'off') return undefined;
+    const { originStatements } = await import('../../core/services/log-origin.js');
+    const statements = await originStatements(directory, task);
+    return statements.length ? { statements, tokenBudget: cfg.tokenBudget } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The prompt's log origins (change: add-log-anchor-conclusions), added after the task block inside
+ * the same token budget. With no origin to state, `block` comes back unchanged. Never throws.
+ */
+async function withLogOrigins(
+  directory: string,
+  block: string,
+  statements: OriginStatements,
+  tokenBudget: number,
+  pushed?: BriefingPushed[],
+  delivery?: LogOriginDelivery,
+): Promise<string> {
+  try {
+    const { findingIdentity, readSession, wasShown } = await import('../../core/services/hook-session.js');
+    const session = readSession(directory, delivery?.sessionId);
+    const fresh = statements
+      .map(o => ({ o, identity: findingIdentity('log-origin', o.subject, o.proof).identity }))
+      .filter(x => !wasShown(session, x.identity, 'agent'));
+    const { estimateTokens } = await import('../../core/services/llm-service.js');
+    const { frameServedContent } = await import('../../core/services/served-content.js');
+    const assemble = (xs: typeof fresh) => {
+      const origins = frameServedContent(['Log origins [source-derived]:', ...xs.map(x => `  • ${x.o.text}`)].join('\n'), ['source-derived'], 'log origin');
+      return block ? `${block}\n\n${origins}` : origins;
+    };
+    // Whole lines only: the strongest-first order is kept, and a line that does not fit is dropped.
+    let kept = fresh;
+    while (kept.length && estimateTokens(assemble(kept)) > tokenBudget) kept = kept.slice(0, -1);
+    if (!kept.length) return block;
+    for (const x of kept) {
+      delivery?.shown.push({ identity: x.identity, subject: x.o.subject });
+      pushed?.push({ kind: 'log-origin', files: x.o.files });
+    }
+    return assemble(kept);
+  } catch {
+    return block;
+  }
+}
+
+/** Mark the stated log origins shown in the session, once the block holding them is printed. Never throws. */
+export async function markOriginsShown(directory: string, sessionId: string | undefined, shown: LogOriginDelivery['shown']): Promise<void> {
+  if (!sessionId || !shown.length) return;
+  try {
+    const { markShown, readSession, writeSession } = await import('../../core/services/hook-session.js');
+    const session = readSession(directory, sessionId);
+    for (const o of shown) markShown(session, o.identity, { code: 'log-origin', subject: o.subject }, 'prompt-submitted', 'agent');
+    await writeSession(directory, sessionId, session);
+  } catch { /* best-effort, like the delivery record */ }
 }
 
 async function buildTaskInjection(
   directory: string,
   prompt: string,
   onGateEvaluation?: (evaluation: RelevanceGateEvaluation) => void,
+  pushed?: BriefingPushed[],
 ): Promise<string> {
   let cfg: ReturnType<typeof resolveInjectionConfig>;
   try {
@@ -193,7 +380,14 @@ async function buildTaskInjection(
       return evaluation.reason === 'no-graph' ? pointerLineFor('no-graph') : '';
     }
     const exact = keepExactAnchors(found, anchors);
-    if (!exact) return withhold('no-anchor', ['anchor-unresolved']);
+    if (!exact) {
+      // Silence means "no such code" only while the index is current: a name added since the last
+      // analyze does not resolve either, so say that the index is behind (trust bar).
+      const withheld = withhold('no-anchor', ['anchor-unresolved']);
+      const { computeStaleness } = await import('../../core/services/mcp-handlers/confidence-boundary.js');
+      const stale = await computeStaleness(directory).catch(() => undefined);
+      return stale ? staleAnchorLine(anchors, stale.detail) : withheld;
+    }
     const result = exact;
     result.suggestedTools = found.suggestedTools;
     // Suggest only tools the wired MCP surface exposes (default surface when unwired).
@@ -207,13 +401,20 @@ async function buildTaskInjection(
     const evaluation: RelevanceGateEvaluation = { passes: true, passedCriteria: ['exact-anchor'], failedCriteria: [] };
     onGateEvaluation?.(evaluation);
     recordInjectionVerdict(directory, evaluation);
-    return renderInjectionBlock(result, cfg);
+    return renderInjectionBlock(result, cfg, pushed);
   } catch (error) {
     // A failed lookup is silent: a hook says nothing about OpenLore's own failure, and the agent
     // keeps its turn (change: hook-reliability). The verdict is still recorded for telemetry, and
     // what failed goes to hook health.
     return withhold('error', ['orient-error'], errorReason(error));
   }
+}
+
+/** The line for names that did not resolve against an index that is behind the working tree. */
+export function staleAnchorLine(anchors: readonly string[], detail: string): string {
+  const one = (t: string) => t.replace(/\s+/g, ' ').trim();
+  const shown = anchors.slice(0, 3).map(a => `\`${one(a).slice(0, 60)}\``).join(', ');
+  return `[OpenLore] ${shown}${anchors.length > 3 ? ` and ${anchors.length - 3} more` : ''} did not resolve, but the index is behind the working tree (${one(detail)}): the code may exist. Search for it, or run \`openlore analyze\`.`;
 }
 
 /**

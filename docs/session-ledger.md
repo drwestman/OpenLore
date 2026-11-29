@@ -78,21 +78,119 @@ Two more records, written by the agent-loop hooks (change: `hook-reliability`). 
 |------|---------------|-------|
 | `hook-runs.jsonl` | hook run that reached the hook | time, moment, whole-process time, outcome (`ok`, `error`, `overrun`), findings shown, and for an `error` its reason (one line, 160 characters at most). Cut to its newest half past 1 MB |
 | `hook-delivered/<session>.json` | harness session | each finding shown, by identity (code, subject, proof): who saw it, and its state |
+| `hook-delivered/last-session.json` | repository (never pruned) | the newest session's HEAD and decision-ledger size at its last record write, and the session before it: the base of the next session's catch-up |
+| `hook-delivered/.<session>.catch-up.{start,json}` | harness session | the catch-up worker's claim and its result lines (change: `add-session-catch-up-briefing`); pruned with the records after 7 days |
 
 What happened to a finding the hooks showed, as `openlore status` counts it:
 
 | State | Rule |
 |-------|------|
-| `fixed` | after an agent edit to its file, the same check ran to completion on that file and did not report it |
-| `decided` | a decision's title, rationale, or consequences cites its id (`f:1a2b3c4d`); joined when `openlore status` runs |
-| `open` | the session's stop receipt still reported it |
+| `fixed` | after an agent edit to its file, the same check ran to completion on that file and did not report it; or, for a finding handed back at stop, a later stop's receipt ran its check fully (not failed, timed out, capped, or with a file skipped: `checksIncomplete`), was not cut by its item cap, and did not report it |
+| `decided` | a decision that is not rejected cites its id (`f:1a2b3c4d`) in its title, rationale, or consequences; joined when `openlore status` runs |
+| `open` | the session's stop receipt still reported it (a handed-back finding is reported to you once, in the block reason) |
 | `not assessed` | none of the above: the check did not run again |
+
+A finding the before-stop hook handed back to the agent records when (`handedBackAt`).
+`openlore status` also counts those alone, as fixed, decided, or still open (`hookOutcomes.handedBack`
+in `--json`), so you can see whether a hand-back was acted on.
 
 Limits: without a harness `session_id` nothing is recorded per session. A check that failed or timed
 out proves nothing, so the finding stays not assessed. A decision that does not cite the id is not
 counted. OpenLore cannot read the agent's final message: `open` means the stop receipt, which you
 see, still listed it. One problem found by two checks (for example a phantom import after an edit and
 `verify_change` at stop) is two findings. A crash before the hook code loads is not counted.
+
+## Evidence yield
+
+The same `hook-delivered/<session>.json` record also keeps each pushed line that names a file, a
+symbol, or a test path (change: `add-pushed-evidence-yield`): its moment, its kind, what it names,
+and when. Never its text. A line is **followed by use** the first time, later in the same session,
+the agent reads (the `Read` tool, where the `after-read` hook is wired) or edits a file it names, runs a shell command whose text names a test path it names (as a
+whole path: after the repository's absolute path, or bare or after `./` from the directory the
+command runs in: its working directory, moved by leading `cd <dir> &&` steps; a command that changes
+directory any other way, such as a later or quoted `cd`, `pushd`, `-C`, `--prefix`, or `--filter`,
+counts only the absolute path), or `orient` or `recall` in this worktree serves a symbol it names (their lease
+tokens record what they served; other tools record nothing). A before-edit line that names the file being edited is not
+followed by that same edit, only by a later one.
+
+| Moment | Kinds |
+|--------|-------|
+| `prompt-submitted` | `briefing-function`, `briefing-files`, `log-origin` |
+| `before-edit`, `after-tools` | `generated-file` (names the source it prints, when that is a file; a lockfile line names none), `pending-reference`, `phantom-reference`, `check-weakening`, `background-change`, `edit-loop`, `peer-change`, `log-origin` (`after-tools` only, a failing command; names the emitting file) |
+| `before-stop` | `phantom-reference`, `check-weakening`, `test-evidence`, `public-surface`, `service-contract`, `test-runs` (the test files it names) |
+| `after-compact` | `handoff-touched`, `handoff-tests` (only a test named by its file path) |
+
+`openlore status` prints one line per moment and kind for the last 7 days (pushed, followed, share),
+and a `Cut candidates` line naming each kind pushed 20 times or more and never followed. Nothing is
+turned off for you. `--json` carries the same numbers as `evidenceYield`; with no recorded line it is
+absent.
+
+Limits: "followed by use" is a proxy, not "helped": the agent can act on a line by not editing, and
+can edit a named file for another reason, so the share is an upper bound and a zero is the strong
+signal. Reads are not observed yet (no hook sees them), so a line the agent only reads after is
+counted as not followed. A serve is matched through the worktree's lease tokens, so an `orient` or
+`recall` from another session in the same worktree (or `openlore orient` in a terminal there)
+counts too. A shell
+command that only names a test path (`git add src/f.test.ts`) counts like one that runs it. The
+`before-stop` lines measure what was done after the stop: a line handed back to the agent, or one
+shown to you. Only the kinds above are recorded: the prompt briefing's call-neighbour, team-memory,
+and spec-domain lines, the stop receipt's other items (`structural_diff`, `blast_radius`, and the
+rest), and the handoff's open-change and in-scope lines are not. A line that names nothing (a notice, the slim
+digest, a disclosure) is not recorded either, and neither is the `subagent-start` briefing: Claude Code
+does not document that a sub-agent's tool calls carry the parent's `session_id`. Only sessions whose
+hooks send a `session_id` are measured. A record git tracks came with the repository and is not
+counted; a record copied in some other way (an archive) cannot be told from your own, so read the
+yield of a repository you did not create with care.
+
+## Log origins
+
+A failed command or a prompt often holds a printed log line, such as
+`payment 84c2 failed after 3 retries`. The source holds a template
+(`` logger.error(`payment ${id} failed after ${n} retries`) ``), so a text search for the line finds
+nothing. OpenLore states the line's emitter instead (change: `add-log-anchor-conclusions`).
+
+**The facts.** `openlore analyze` records each logging call and each `throw` / `raise` with a string
+or template literal in `.openlore/analysis/log-templates.json`: the message's ordered constant parts,
+its file and lines, and the enclosing function when the call graph has one for it (a function inside
+an object literal is not named). The records ride the per-file facts, so at `analyze` an edited file
+re-extracts only its own templates, with no extra parse; the file watcher re-extracts a saved file to
+keep the index live. Every part is a verbatim piece of the
+source: an interpolation, an escape, a `str.format` field, a non-literal operand, or a printf
+placeholder where the runtime formats it (Python's `%` operator; Node and Python `logging` only when
+arguments follow the message, and only their own conversions) is a gap between parts. A message with no constant part (`logger.info(buildMessage(ctx))`) is
+counted per file as unmatchable.
+
+**The match.** A template matches a line when all its parts appear in the line, in order. Matches
+rank by total constant length. A template with fewer than 12 constant characters (whitespace
+excluded) is never matched. Each file's templates are bound to the hash of the text they came from:
+before a match is stated, the file is read again, and an origin is stated only when the file still has
+that hash (so its line, function, and callee are exactly as recorded) and the parts are on the
+recorded lines. An edit not yet re-indexed makes that file's origins silent.
+
+| Moment | When | What is added |
+|--------|------|---------------|
+| `after-tools` | a shell command exits non-zero (Claude Code `PostToolUseFailure`, or a Codex result with a non-zero exit); the last 32,768 characters of its output, last 200 lines | per matched line, at most three per call: `file:line`, the enclosing function, the logger or error, and the matched parts |
+| `prompt-submitted` | the prompt holds a matching line | the same, as a `Log origins` block after the task block, inside the same token budget |
+| `verify_claim` kind `log-origin` | you ask (subject: the line) | `confirmed` when exactly one template matches, its file is unchanged since it was indexed, and no file was cut at the 2,000-template cap; else `unverifiable`, with the candidates or the counts |
+
+Each origin is stated once per session, across both moments (marked only once it is printed), and
+is advisory: it never blocks. The printed line is shown with credentials redacted. A
+command that exits zero runs no matching. Nothing is tailed, stored, or sent: only the text the hook
+already received is read.
+
+Limits: TypeScript, JavaScript, and Python files only; other languages, and scripts inside `.vue`,
+`.svelte`, or HTML files, yield no templates and no counts (they are analyzed as blanked script
+text, which is not the file on disk). A sub-agent's task gets no origins.
+Loggers are found through a closed table (`console`, `logger`, `log`, `logging`, `winston`, `pino`,
+`bunyan`, `consola`, `signale`, `loglevel`, or a receiver ending in `logger`, with a method such as
+`error`, `warn`, `info`, `debug`); a custom wrapper is missed. The hooks state one origin, or up to
+three tied ones with the tie named; with more they stay silent, and the claim kind gives the count.
+Code analyze does not index (dependencies, `node_modules`, `vendor`, build output, excluded files)
+may print the same line: an origin names the indexed template that matches, and `confirmed` means
+the only indexed one. A line printed by another version of the code may match a different line or
+nothing. A message
+split across printed lines (an embedded newline) is not matched. A source line in the output (a
+code frame, a grep hit) is skipped, since it is not a printed message.
 
 ## Lease tokens
 

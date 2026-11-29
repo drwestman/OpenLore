@@ -94,6 +94,8 @@ export const ARTIFACT_FINGERPRINT = 'fingerprint.json';
 
 /** Factual origin of the live analysis corpus (`source-derived` or `imported`). */
 export const ARTIFACT_ANALYSIS_ORIGIN = 'analysis-origin.json';
+/** The once-per-session slim digest beside `CODEBASE.md` (change: adopt-agent-context-interop). */
+export const ARTIFACT_SLIM_DIGEST = 'CODEBASE.slim.md';
 
 /** Filename for the SQLite call-graph edge store */
 export const ARTIFACT_CALL_GRAPH_DB = 'call-graph.db';
@@ -144,6 +146,21 @@ export const ARTIFACT_PARSE_HEALTH = 'parse-health.json';
  * site, so every consumer reads "no artifact" as "no boundary" and a clean repo pays nothing.
  */
 export const ARTIFACT_DYNAMIC_BOUNDARY = 'dynamic-boundary.json';
+
+/**
+ * Filename for the log and error message template index (change: add-log-anchor-conclusions):
+ * the ordered constant parts of each logging call and thrown message, by file. Written whenever
+ * analyze walked a file of a template language; absent means "not indexed", never "no template".
+ */
+export const ARTIFACT_LOG_TEMPLATES = 'log-templates.json';
+
+/**
+ * Filename for the cross-language binding index (change: add-ffi-boundary-edges): each declared
+ * binding (napi-rs, pyo3, wasm-bindgen, cgo) and each computed foreign-name site, by file. Absent
+ * when the repository has none. Read by the watcher (to join a changed caller to an unchanged
+ * binding) and by the conclusions that disclose computed foreign names.
+ */
+export const ARTIFACT_FFI_BINDINGS = 'ffi-bindings.json';
 
 /** Filename for the external package inventory artifact */
 export const ARTIFACT_EXTERNAL_PACKAGES = 'external-packages.json';

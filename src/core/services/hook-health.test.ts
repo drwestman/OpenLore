@@ -125,11 +125,87 @@ describe('readFindingOutcomes (task 7.2)', () => {
     expect(o.fixed + o.decided + o.open + o.notAssessed).toBe(o.total);
   });
 
+  it('counts the findings handed back at stop by outcome: fixed, decided, still open', async () => {
+    const root = fresh();
+    const back = (state?: string) => ({ ...f(state), moment: 'before-stop', handedBackAt: '2026-11-28T10:00:00.000Z' });
+    writeRecord(root, 'one', { [ids[0]]: back('fixed'), [ids[1]]: back('open'), [ids[2]]: back('open'), [ids[3]]: f('open') });
+    const { saveDecisionStore } = await import('../decisions/store.js');
+    await saveDecisionStore(root, {
+      version: '1', sessionId: 's', updatedAt: new Date().toISOString(),
+      decisions: [{ id: 'dec00002', status: 'approved', title: 'Keep the cycle', rationale: `Accepted as f:${ids[2].slice(0, 8)}.`, consequences: '', proposedRequirement: null, affectedDomains: [], affectedFiles: [] } as never],
+    });
+    const o = await readFindingOutcomes(root);
+    expect(o.handedBack).toEqual({ total: 3, fixed: 1, decided: 1, open: 1 });
+    // A rejected decision decided nothing (round 3).
+    await saveDecisionStore(root, {
+      version: '1', sessionId: 's', updatedAt: new Date().toISOString(),
+      decisions: [{ id: 'dec00002', status: 'rejected', title: 'Keep the cycle', rationale: `Accepted as f:${ids[2].slice(0, 8)}.`, consequences: '', proposedRequirement: null, affectedDomains: [], affectedFiles: [] } as never],
+    });
+    expect((await readFindingOutcomes(root)).handedBack).toEqual({ total: 3, fixed: 1, decided: 0, open: 2 });
+    // Not handed back: counted among all findings only.
+    expect(o.total).toBe(4);
+    // No hand-back recorded: no hand-back counts.
+    const plain = fresh();
+    writeRecord(plain, 'one', { [ids[0]]: f('open') });
+    expect((await readFindingOutcomes(plain)).handedBack).toBeUndefined();
+  });
+
+  it('a once-per-session notice is not a finding, even when marked fixed', async () => {
+    const root = fresh();
+    const notice = (state?: string) => ({ ...f(state), code: 'notice', subject: 'slim-digest' });
+    writeRecord(root, 'one', { [ids[0]]: notice('fixed'), [ids[1]]: notice(), [ids[2]]: f('open') });
+    expect(await readFindingOutcomes(root)).toEqual({ total: 1, fixed: 0, decided: 0, open: 1, notAssessed: 0 });
+  });
+
+  it('a stated log origin is evidence, not a finding (change: add-log-anchor-conclusions)', async () => {
+    const root = fresh();
+    const origin = { ...f(), code: 'log-origin', subject: 'src/pay.ts:3' };
+    writeRecord(root, 'one', { [ids[0]]: origin, [ids[1]]: f('open') });
+    expect(await readFindingOutcomes(root)).toEqual({ total: 1, fixed: 0, decided: 0, open: 1, notAssessed: 0 });
+  });
+
   it('with no records, all zero; a corrupt record counts nothing', async () => {
     const root = fresh();
     expect(await readFindingOutcomes(root)).toEqual({ total: 0, fixed: 0, decided: 0, open: 0, notAssessed: 0 });
     mkdirSync(join(root, '.openlore', 'session-ledger', 'hook-delivered'), { recursive: true });
     writeFileSync(join(root, '.openlore', 'session-ledger', 'hook-delivered', 'bad.json'), '{"findings": {');
     expect((await readFindingOutcomes(root)).total).toBe(0);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('a hostile repository cannot redirect the run record (change: add-first-touch-file-briefing, review round 2)', () => {
+  it('a committed symlink at hook-runs.jsonl or session-ledger/ is not written through', async () => {
+    const { symlinkSync } = await import('node:fs');
+    const root = mkdtempSync(join(tmpdir(), 'olhealth-link-'));
+    const outside = mkdtempSync(join(tmpdir(), 'olhealth-outside-'));
+    try {
+      mkdirSync(join(root, '.openlore', 'session-ledger'), { recursive: true });
+      writeFileSync(join(outside, 'victim.txt'), 'precious\n');
+      symlinkSync(join(outside, 'victim.txt'), hookRunsPath(root));
+      await recordHookRun(root, { moment: 'after-read', ms: 1, outcome: 'ok', shown: 0 });
+      expect(readFileSync(join(outside, 'victim.txt'), 'utf8')).toBe('precious\n');
+      rmSync(join(root, '.openlore', 'session-ledger'), { recursive: true });
+      symlinkSync(outside, join(root, '.openlore', 'session-ledger'));
+      await recordHookRun(root, { moment: 'after-read', ms: 1, outcome: 'ok', shown: 0 });
+      expect(existsSync(join(outside, 'hook-runs.jsonl'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('a committed FIFO at hook-runs.jsonl is not written or waited on', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const root = mkdtempSync(join(tmpdir(), 'olhealth-fifo-'));
+    try {
+      mkdirSync(join(root, '.openlore', 'session-ledger'), { recursive: true });
+      execFileSync('mkfifo', [hookRunsPath(root)], { windowsHide: true });
+      const t = Date.now();
+      await recordHookRun(root, { moment: 'after-read', ms: 1, outcome: 'ok', shown: 0 });
+      expect(Date.now() - t).toBeLessThan(1_000);
+      expect(statSync(hookRunsPath(root)).isFIFO()).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -8519,6 +8519,109 @@ with the reason stated, and its symbol SHALL NOT be described as untested.
 - **WHEN** a test uses an assertion form no recognizer knows
 - **THEN** the class is `reaches` and the answer says the framework's assertions were not recognized
 
+### Requirement: ExtractionFactEarlyCutoff
+
+The incremental update SHALL compute a deterministic digest of each changed file's extracted
+facts, without byte positions, and SHALL stop propagation when the file is eligible and its digest
+equals the stored digest: only that file's positions move, no relation is rewritten, no dependent
+file is parsed again, and no file is marked stale. Digests of different versions SHALL NOT be
+compared. Otherwise the resulting graph SHALL NOT change.
+
+#### Scenario: A comment-only edit parses no caller
+
+- **WHEN** an indexed file with callers in other files is edited to change only comments and formatting
+- **THEN** no caller file is parsed, and no file is marked stale
+- **AND** the graph equals the graph `analyze --force` produces
+
+#### Scenario: The file's own positions stay exact
+
+- **WHEN** a cut-off edit inserts a comment block at the top of a file
+- **THEN** each symbol's stored line range matches the current source
+
+#### Scenario: A structural change propagates as today
+
+- **WHEN** an edit changes a signature, or adds or removes a symbol, call, or import
+- **THEN** the digests differ and the existing closure, work budget, and stale marks apply unchanged
+
+#### Scenario: A version change never compares old digests
+
+- **WHEN** the analyzer runs with a digest version that differs from the stored one
+- **THEN** every stored digest is discarded and no file cuts off on it
+
+### Requirement: EarlyCutoffEligibility
+
+A changed file SHALL be eligible for the early cutoff only when no route is read from it, it is
+not in the stale region, it has no synthesized relation other than CHA dispatch, no HTTP,
+contract, or cross-file inheritance relation, and no other member of the same batch relies on it
+to rebuild a caller or a consumer.
+
+#### Scenario: A route file never cuts off
+
+- **WHEN** a file the route readers find a route in is edited to change only comments or layout
+- **THEN** the existing path runs, and the graph equals the graph `analyze --force` produces
+
+#### Scenario: A batch member another member relies on takes the full path
+
+- **WHEN** one batch adds a symbol in one file and edits only comments in a later file that calls it
+- **THEN** the later file is re-resolved, and the graph equals the graph `analyze --force` produces
+
+### Requirement: LogTemplatesAreExtractedInTheExistingWalk
+
+During Pass 1, a logging call in a closed per-language callee table, and a `throw` or `raise` of a
+literal message, SHALL yield a template record (ordered constant parts, file, line, enclosing
+symbol) in a sidecar index rebuilt with the owning file's facts. A message with no constant part
+SHALL be counted as unmatchable for its file. A language outside the table SHALL produce no records
+and no counts. Extraction SHALL add no parse pass.
+
+#### Scenario: A template literal yields ordered constant parts
+
+- **WHEN** Pass 1 walks a file that contains `` logger.error(`payment ${id} failed after ${n} retries`) ``
+- **THEN** a template record exists with the constant parts `payment `, ` failed after `, and
+  ` retries` in order, the call's file and line, and the enclosing function
+
+#### Scenario: A dynamic message is a counted boundary
+
+- **WHEN** extraction meets `logger.info(buildMessage(ctx))`
+- **THEN** no template record is written and the file's unmatchable count increases by one
+
+### Requirement: FfiBindingsBecomeConfidenceTieredEdges
+
+In a repository with two or more bound languages, the analyzer SHALL record declared cross-language
+binding sites from a closed set (napi-rs, pyo3, wasm-bindgen, cgo `//export`) with file, line and
+bound name, and SHALL join a foreign call to a binding by exact bound name into a synthesized edge
+that names its producing rule. A cgo `//export` is recorded and disclosed but not joined: a C call
+to it already resolves by name. A bound name declared by more than one binding SHALL produce no edge
+and a disclosed ambiguity. A foreign name computed at run time SHALL produce no edge and SHALL be
+counted as an unresolved binding, disclosed through the confidence boundary of affected answers.
+`blast_radius`, `orient`, test selection, dead-code detection and `verify_claim` SHALL read these
+edges like any other synthesized edge. The capability matrix SHALL report `ffiBridges` only where a
+live extractor backs it.
+
+#### Scenario: A bound function is no longer falsely dead
+
+- **GIVEN** a Rust function exported with `#[napi]` and called from TypeScript
+- **WHEN** analysis runs
+- **THEN** a synthesized edge with rule `ffi-napi` links the call to the function, `blast_radius`
+  counts the TypeScript caller, and the function is not a clean dead-code candidate
+
+#### Scenario: A computed name is disclosed, not guessed
+
+- **GIVEN** a foreign call whose target name is built from a string at run time
+- **WHEN** analysis runs
+- **THEN** no edge is emitted and affected answers disclose an unresolved-binding count
+
+#### Scenario: Ambiguity produces no edge
+
+- **GIVEN** a foreign call whose bound name matches two binding declarations
+- **WHEN** the join runs
+- **THEN** no edge is emitted and the ambiguity is disclosed
+
+#### Scenario: A single-language repository pays nothing
+
+- **GIVEN** a repository with one language
+- **WHEN** analysis runs
+- **THEN** the join adds no edge and the capability matrix does not claim `ffiBridges`
+
 ## Sub-components
 
 > `SignatureExtractor` is an orchestrator. Each sub-component below implements one logical block.

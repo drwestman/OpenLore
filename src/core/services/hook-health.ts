@@ -6,11 +6,11 @@
  * 1 MB. Local only: nothing here is sent anywhere. Recording never throws and never changes what a
  * hook prints.
  */
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFile } from '../decisions/atomic-store.js';
 import { OPENLORE_DIR } from '../../constants.js';
-import { LOOP_MOMENTS, deliveredDir } from './hook-session.js';
+import { LOOP_MOMENTS, deliveredDir, handBackOutcome, plainDirs } from './hook-session.js';
 import { sanitizeForTerminal } from '../../utils/misc.js';
 
 export type HookOutcome = 'ok' | 'error' | 'overrun';
@@ -58,14 +58,18 @@ export async function recordHookRun(root: string, run: Omit<HookRun, 't'> & { t?
   try {
     // Never the first writer of `.openlore/`: a repository without one gets no record.
     if (!existsSync(join(root, OPENLORE_DIR))) return;
+    // A committed symlink at `.openlore/` or `session-ledger/` would put the record outside the repository.
+    if (!plainDirs(root, [OPENLORE_DIR, 'session-ledger'])) return;
     const path = hookRunsPath(root);
     mkdirSync(join(root, OPENLORE_DIR, 'session-ledger'), { recursive: true });
     const reason = run.outcome === 'error' && run.reason ? boundedReason(run.reason) : undefined;
     const line = JSON.stringify({ t: run.t ?? new Date().toISOString(), moment: run.moment, ms: Math.round(run.ms), outcome: run.outcome, shown: run.shown, ...(reason ? { reason } : {}) });
     // One descriptor for the append, the size, and the read: no check-then-use on the path.
-    const fd = openSync(path, 'a+');
+    // Never through a link, and only into a regular file (a committed FIFO or device is not one).
+    const fd = openSync(path, fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0), 0o644);
     let text: string | undefined;
     try {
+      if (!fstatSync(fd).isFile()) return;
       writeSync(fd, `${line}\n`);
       const size = fstatSync(fd).size;
       if (size > MAX_BYTES) {
@@ -133,7 +137,11 @@ export function readHookHealth(root: string, now = Date.now()): MomentHealth[] {
 }
 
 /** What happened to the findings the hooks showed (design section 4); the four counts sum to `total`. */
-export interface FindingOutcomes { total: number; fixed: number; decided: number; open: number; notAssessed: number }
+export interface FindingOutcomes {
+  total: number; fixed: number; decided: number; open: number; notAssessed: number;
+  /** Of those, the ones a stop handed back to the agent, by outcome (change: add-verification-feedback-loop). */
+  handedBack?: { total: number; fixed: number; decided: number; open: number };
+}
 
 /**
  * Over the session records touched in the last 7 days: each distinct finding shown, counted once,
@@ -145,7 +153,7 @@ export async function readFindingOutcomes(root: string, now = Date.now()): Promi
   const dir = deliveredDir(root);
   let names: string[];
   try { names = readdirSync(dir).filter(n => n.endsWith('.json')); } catch { return out; }
-  const findings = new Map<string, { state?: string }>();
+  const findings = new Map<string, { state?: string; handedBackAt?: string }>();
   for (const n of names) {
     try {
       // One descriptor for the age check and the read: no check-then-use on the path.
@@ -157,13 +165,20 @@ export async function readFindingOutcomes(root: string, now = Date.now()): Promi
       } finally {
         closeSync(fd);
       }
-      const rec = JSON.parse(text) as { findings?: Record<string, { state?: unknown }> };
+      const rec = JSON.parse(text) as { findings?: Record<string, { state?: unknown; code?: unknown; handedBackAt?: unknown }> };
       for (const [identity, f] of Object.entries(rec.findings ?? {})) {
         if (!/^[0-9a-f]{64}$/.test(identity) || !f || typeof f !== 'object') continue;
+        // A once-per-session notice (the no-index line, the silence contract, the slim digest) is
+        // not a finding: counting it would report deliveries as findings shown or fixed.
+        // A log origin (change: add-log-anchor-conclusions) is evidence, not a fault to fix: no check
+        // settles it, so counting it would report it as a finding forever "not assessed".
+        if (f.code === 'notice' || f.code === 'log-origin') continue;
         const prior = findings.get(identity);
         const state = typeof f.state === 'string' ? f.state : undefined;
-        // One finding in two sessions: its best outcome counts.
-        if (!prior || (state === 'fixed') || (state === 'open' && !prior.state)) findings.set(identity, { state });
+        const handedBackAt = typeof f.handedBackAt === 'string' ? f.handedBackAt : prior?.handedBackAt;
+        // One finding in two sessions: its best outcome counts; handed back in either is handed back.
+        if (!prior || (state === 'fixed') || (state === 'open' && !prior.state)) findings.set(identity, { state, ...(handedBackAt ? { handedBackAt } : {}) });
+        else if (handedBackAt && !prior.handedBackAt) prior.handedBackAt = handedBackAt;
       }
     } catch { /* an unreadable record counts nothing */ }
   }
@@ -171,9 +186,16 @@ export async function readFindingOutcomes(root: string, now = Date.now()): Promi
   try {
     const { loadDecisionStore } = await import('../decisions/store.js');
     const store = await loadDecisionStore(root, { readOnly: true });
-    decisionText = store.decisions.map(d => `${d.title}\n${d.rationale}\n${d.consequences}`).join('\n');
+    // A rejected decision decided nothing.
+    decisionText = store.decisions.filter(d => d.status !== 'rejected').map(d => `${d.title}\n${d.rationale}\n${d.consequences}`).join('\n');
   } catch { /* no decisions to join */ }
   for (const [identity, f] of findings) {
+    const back = handBackOutcome(identity, { code: '', subject: '', moment: '', shownAt: '', audiences: [], ...(f.state === 'fixed' || f.state === 'open' ? { state: f.state } : {}), ...(f.handedBackAt ? { handedBackAt: f.handedBackAt } : {}) }, decisionText);
+    if (back) {
+      out.handedBack ??= { total: 0, fixed: 0, decided: 0, open: 0 };
+      out.handedBack.total++;
+      out.handedBack[back]++;
+    }
     out.total++;
     if (f.state === 'fixed') out.fixed++;
     else if (decisionText.includes(`f:${identity.slice(0, 8)}`)) out.decided++;

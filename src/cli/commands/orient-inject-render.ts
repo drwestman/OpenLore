@@ -19,6 +19,7 @@ import { frameServedContent, type ServedContentProvenance } from '../../core/ser
 import { tokenize } from '../../core/analyzer/bm25-tokenizer.js';
 import type { ContextInjectionConfig } from '../../types/index.js';
 import { sanitizeForTerminal } from '../../utils/misc.js';
+import type { PushedKind, PushedRefs } from '../../core/services/hook-session.js';
 
 /** Injection settings with every documented default applied. */
 export interface ResolvedInjectionConfig {
@@ -166,6 +167,11 @@ export function keepExactAnchors(result: LeanOrientResult, anchors: readonly str
   ])];
   if (!fns.length && !files.length) return undefined;
   const keptNames = new Set(fns.map(f => f.name));
+  const linkedDomains = new Set(fns.flatMap(f => (f.linkedSpecs ?? []).map(l => l?.domain)).filter((d): d is string => typeof d === 'string'));
+  const keptSpecs = (result.specDomains ?? []).filter(sd => {
+    const domain = typeof sd === 'string' ? sd : sd?.domain;
+    return typeof domain === 'string' && linkedDomains.has(domain);
+  });
   const stale = (result.indexStaleness?.staleFiles ?? []).filter(f => files.includes(f));
   return {
     task: anchors.filter(a => fns.some(f => f.name === a || f.name?.split('.').pop() === a) || files.some(f => fileHit(f) && paths.includes(a))).join(', '),
@@ -174,6 +180,9 @@ export function keepExactAnchors(result: LeanOrientResult, anchors: readonly str
     relevantFunctions: fns,
     relevantFiles: files,
     callPaths: (result.callPaths ?? []).filter(p => keptNames.has(p.function)),
+    // A spec domain an `Implementation` anchor links to a kept function is about that code: keep it
+    // (trust bar). One linked only to dropped functions is not.
+    ...(keptSpecs.length ? { specDomains: keptSpecs } : {}),
     ...(typeof result.parseHealth === 'string' && files.some(f => result.parseHealth!.includes(f)) ? { parseHealth: result.parseHealth } : {}),
     ...(stale.length && result.indexStaleness ? { indexStaleness: { ...result.indexStaleness, staleFiles: stale } } : {}),
     ...(result.injectedMemories ? { injectedMemories: result.injectedMemories } : {}),
@@ -312,17 +321,23 @@ interface OrientFn {
   fanOut?: number;
   isHub?: boolean;
   provenance?: ServedContentProvenance;
+  /** The spec requirements whose `Implementation` anchor links this function's file. */
+  linkedSpecs?: Array<{ domain?: string }>;
 }
 
 interface CallNeighbour {
   name?: string;
   filePath?: string;
+  className?: string;
 }
 
 interface OrientCallPath {
   function?: string;
   callers?: CallNeighbour[];
   callees?: CallNeighbour[];
+  /** Distinct callers and callees in all; the lists are capped. */
+  callerCount?: number;
+  calleeCount?: number;
 }
 
 /** Compact house-style summary for the touched region (change: add-codebase-style-fingerprint). */
@@ -479,6 +494,9 @@ function take<T>(arr: T[] | undefined, n: number): T[] {
   return (arr ?? []).slice(0, n);
 }
 
+/** A briefing line that names a file or symbol, for the evidence-yield record (change: add-pushed-evidence-yield). */
+export type BriefingPushed = PushedRefs & { kind: PushedKind };
+
 /**
  * Render the full injection block from a lean orient result, hard-capped to the
  * token budget. The header, framing, and task line are mandatory (a small fixed
@@ -491,8 +509,11 @@ function take<T>(arr: T[] | undefined, n: number): T[] {
  * declares its name/file fields as required strings, a partial/forward-incompat
  * result must never leak a literal `undefined`, `[object Object]`, or a stray
  * leading comma into the agent's context.
+ *
+ * When `pushed` is given, each printed line that names a function or files is
+ * appended to it with what it names; a line the budget left out is not.
  */
-export function renderInjectionBlock(result: LeanOrientResult, cfg: ResolvedInjectionConfig): string {
+export function renderInjectionBlock(result: LeanOrientResult, cfg: ResolvedInjectionConfig, pushed?: BriefingPushed[]): string {
   const task = (typeof result.task === 'string' ? result.task : '').replace(/\s+/g, ' ').trim().slice(0, 200);
   const sourceProvenance = result.servedContentProvenance?.relevantFunctions
     ?? result.relevantFunctions?.find(f => f.provenance)?.provenance
@@ -570,6 +591,7 @@ export function renderInjectionBlock(result: LeanOrientResult, cfg: ResolvedInje
   }
 
   const optional: string[] = [];
+  const named = new Map<string, BriefingPushed>();
   const clean = (xs: Array<string | undefined> | undefined, n: number): string[] =>
     (xs ?? []).filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, n);
 
@@ -577,11 +599,19 @@ export function renderInjectionBlock(result: LeanOrientResult, cfg: ResolvedInje
     .filter(f => typeof f?.name === 'string' && typeof f.filePath === 'string');
   if (fns.length > 0) {
     optional.push(`Relevant functions [${sourceProvenance}]:`);
-    for (const f of fns) optional.push(`  • ${f.name} — ${f.filePath}`);
+    for (const f of fns) {
+      const line = `  • ${f.name} — ${f.filePath}`;
+      optional.push(line);
+      named.set(line, { kind: 'briefing-function', files: [f.filePath!], symbols: [{ name: f.name!, file: f.filePath! }] });
+    }
   }
 
   const files = clean(result.relevantFiles, 8);
-  if (files.length > 0) optional.push(`Relevant files [${sourceProvenance}]: ${files.join(', ')}`);
+  if (files.length > 0) {
+    const line = `Relevant files [${sourceProvenance}]: ${files.join(', ')}`;
+    optional.push(line);
+    named.set(line, { kind: 'briefing-files', files });
+  }
 
   // Parse-health boundary — a disclosed lower-bound warning for the surfaced files, so the Pi
   // surface never lets a degraded parse read as genuine absence (change:
@@ -621,15 +651,25 @@ export function renderInjectionBlock(result: LeanOrientResult, cfg: ResolvedInje
     optional.push(`House style (${lang}, ${scope}): ${idioms.join(', ')}`);
   }
 
-  const names = (ns: CallNeighbour[] | undefined): string =>
-    [...new Set((ns ?? []).map(n => n?.name).filter((x): x is string => typeof x === 'string' && x.length > 0))]
-      .slice(0, 3)
-      .join(', ');
+  // At most three names, qualified by class for a method, and how many more there are: three of
+  // five callers shown as the whole list reads as "nothing else calls it".
+  const names = (ns: CallNeighbour[] | undefined, total: number | undefined): string => {
+    const listed = (ns ?? []).filter(n => typeof n?.name === 'string' && n.name.length > 0);
+    const label = (n: CallNeighbour) => (n.className && !n.name!.startsWith(`${n.className}.`) ? `${n.className}.${n.name}` : n.name!);
+    const shown = [...new Set(listed.map(label))].slice(0, 3);
+    if (!shown.length) return '';
+    const represented = listed.filter(n => shown.includes(label(n))).length;
+    // Without a total (an older index), a full list of five may hide more: say "or more".
+    const all = typeof total === 'number' && total >= listed.length ? total : listed.length;
+    const more = all - represented;
+    const open = typeof total !== 'number' && listed.length >= 5;
+    return `${shown.join(', ')}${more > 0 ? ` +${more}${open ? ' or more' : ' more'}` : open ? ' (maybe more)' : ''}`;
+  };
   const paths = take(result.callPaths, 5).filter(p => p.function);
   const pathLines: string[] = [];
   for (const p of paths) {
-    const callers = names(p.callers);
-    const callees = names(p.callees);
+    const callers = names(p.callers, p.callerCount);
+    const callees = names(p.callees, p.calleeCount);
     const parts: string[] = [];
     if (callers) parts.push(`← ${callers}`);
     if (callees) parts.push(`→ ${callees}`);
@@ -663,6 +703,8 @@ export function renderInjectionBlock(result: LeanOrientResult, cfg: ResolvedInje
     const candidate = frameServedContent(candidateLines.join('\n'), candidateProvenances, 'task-scoped orientation');
     if (estimateTokens(candidate) > cfg.tokenBudget) break;
     lines.push(line);
+    const refs = named.get(line);
+    if (refs && pushed) pushed.push(refs);
   }
   const finalProvenances = lines.some(l => l.startsWith('Spec domains ['))
     ? [...baseProvenances, specProvenance]

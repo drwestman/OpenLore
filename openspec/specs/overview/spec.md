@@ -32,6 +32,7 @@ This system is organized into the following domains (each link resolves to a spe
 | Architecture | The layered architecture, the unified structural substrate, and the six closed capability families every MCP tool declares. | [spec.md](../architecture/spec.md) |
 | Cli | The `openlore` command surface (analyze, orient, mcp, install, decisions, drift, status, …) and its progress/output rendering. | [spec.md](../cli/spec.md) |
 | Config | Reads, writes, and merges `.openlore/config.json` and `openspec/config.yaml`, including directory setup and the spec-store binding. | [spec.md](../config/spec.md) |
+| Configuration-assistant | Inspects a repository and recommends, plans, applies, verifies, and rolls back OpenLore configuration with evidence (shipped in #720). | [spec.md](../configuration-assistant/spec.md) |
 | Drift | Detects spec/code drift between changes and the spec corpus, and computes memory/decision staleness against git history. | [spec.md](../drift/spec.md) |
 | Generator | Generates OpenSpec-formatted specifications and mapping artifacts from analysis results. | [spec.md](../generator/spec.md) |
 | Llm | A unified interface over LLM providers (Anthropic, OpenAI-compatible, Gemini, CLI-backed providers) used for the generation paths, with a mock provider for tests. | [spec.md](../llm/spec.md) |
@@ -62,15 +63,16 @@ This system is organized into the following domains (each link resolves to a spe
 
 The system SHALL provide deterministic, locally-computed structural context as a substrate for coding agents, grounding all capabilities in static analysis rather than LLM inference.
 
-The system SHALL deliver that context to the agent as evidence at four moments: when a prompt is
-submitted, before an edit, after an edit, and before the agent stops. Every finding SHALL carry
-proof (a file and line, a graph edge, or a receipt) and SHALL lead to one of three actions: the
-agent fixes it; the agent decides and records the decision with a link to the proof; or the agent
-raises it to a human in its own final message or pull-request body. The system SHALL stay quiet
-unless a finding is new and real.
+The system SHALL deliver that context to the agent as evidence at five moments: when a prompt is
+submitted, at the first touch of a file in a session, before an edit, after an edit, and before
+the agent stops. Every pushed fact SHALL be exact or SHALL say it is not assessed and why. Every
+finding SHALL carry proof (a file and line, a graph edge, or a receipt) and SHALL lead to one of
+three actions: the agent fixes it; the agent decides and records the decision with a link to the
+proof; or, only when the evidence warrants it, the agent raises it to a human in its own final
+message or pull-request body. The system SHALL stay quiet unless a finding is new and real.
 
-> Decision recorded: c6d1ad07
-> Date: 2026-06-01
+> Decision recorded: c6d1ad07, refined by 35c3f807 (ADR-0038)
+> Date: 2026-11-27
 
 #### Scenario: Capabilities are grounded in static analysis
 
@@ -86,6 +88,11 @@ unless a finding is new and real.
 
 - **WHEN** a moment runs and no finding is new and real
 - **THEN** the system gives the agent no finding
+
+#### Scenario: The first touch of a file is a moment
+
+- **WHEN** the agent reads a file for the first time in a session
+- **THEN** the system may push evidence about that file, and says nothing when it has none
 
 ## Technical Notes
 
