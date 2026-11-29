@@ -3051,7 +3051,8 @@ function registerOpenlore(
       }
     }
 
-    const proposalContext = proposalContextForPrompt(event.prompt, 'pi');
+    const proposalPrompt = event.messageType === 'user' ? event.prompt : '';
+    const proposalContext = proposalContextForPrompt(proposalPrompt, 'pi');
     if (proposalContext) blocks.push(proposalContext);
 
     // The handoff joins the conversation (a custom message reaches the model as context and stays

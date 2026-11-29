@@ -1096,7 +1096,7 @@ it('uses the current before-agent context root instead of the session-start root
     } as unknown as ExtensionContext;
 
     await sessionStart?.({}, firstCtx);
-    const result = await beforeAgentStart?.({ prompt: 'inspect code', systemPrompt: 'base' }, ctx) as { systemPrompt?: string } | undefined;
+    const result = await beforeAgentStart?.({ type: 'before_agent_start', messageType: 'user', prompt: 'inspect code', systemPrompt: 'base' }, ctx) as { systemPrompt?: string } | undefined;
 
     expect(result?.systemPrompt).toContain('CURRENT ROOT DIGEST');
     expect(result?.systemPrompt).not.toContain(first);
@@ -1179,7 +1179,7 @@ it('omits standing repository context by default and does not orient on the user
     } as unknown as ExtensionContext;
 
     for (const prompt of ['salut !', 'inspect the parser']) {
-      const result = await beforeAgentStart?.({ type: 'before_agent_start', prompt, systemPrompt: 'base' }, ctx) as { systemPrompt?: string } | undefined;
+      const result = await beforeAgentStart?.({ type: 'before_agent_start', messageType: 'user', prompt, systemPrompt: 'base' }, ctx) as { systemPrompt?: string } | undefined;
       expect(result).toBeUndefined();
     }
     expect(requests).toEqual([]);
@@ -1189,6 +1189,14 @@ it('omits standing repository context by default and does not orient on the user
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+/** Minimal valid systemPromptOptions matching Pi's BeforeAgentStartEvent contract. */
+function emptySystemPromptOptions(cwd: string): BeforeAgentStartEvent['systemPromptOptions'] {
+  return {
+    cwd, selectedTools: [], hiddenTools: [], toolSnippets: {}, toolGuidelines: {},
+    promptGuidelines: [], appendSystemPrompt: '', sections: {}, contextFiles: [], skills: [],
+  };
+}
 
 it.each(['tui', 'rpc'])('injects only the proposal instruction for a %s proposal event in default mode', async mode => {
   const dir = await mkdtemp(join(tmpdir(), 'openlore-pi-proposal-context-'));
@@ -1202,17 +1210,44 @@ it.each(['tui', 'rpc'])('injects only the proposal instruction for a %s proposal
     } as unknown as ExtensionContext;
 
     const event = {
-      type: 'before_agent_start', prompt: '/opsx:propose', systemPrompt: 'base',
-      systemPromptOptions: {
-        cwd: dir, selectedTools: [], hiddenTools: [], toolSnippets: {}, toolGuidelines: {},
-        promptGuidelines: [], appendSystemPrompt: '', sections: {}, contextFiles: [], skills: [],
-      },
+      type: 'before_agent_start', messageType: 'user', prompt: '/opsx:propose', systemPrompt: 'base',
+      systemPromptOptions: emptySystemPromptOptions(dir),
     } satisfies BeforeAgentStartEvent;
     const result = await beforeAgentStart?.(event, ctx) as { systemPrompt?: string } | undefined;
 
     expect(result?.systemPrompt).toContain('[OpenLore proposal preparation]');
     expect(result?.systemPrompt).toContain('call openlore_orient with the brief');
     expect(result?.systemPrompt).not.toContain('STANDING DIGEST');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('omits proposal preparation for an idle custom-message before_agent_start event', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'openlore-pi-custom-event-'));
+  try {
+    const beforeAgentStart = registerPiHandlers().get('before_agent_start');
+    const ctx = {
+      cwd: dir, mode: 'tui', hasUI: false,
+      ui: { select: vi.fn(), input: vi.fn(), confirm: vi.fn(), notify: vi.fn() },
+    } as unknown as ExtensionContext;
+
+    const event = {
+      type: 'before_agent_start',
+      messageType: 'custom',
+      message: {
+        role: 'custom',
+        customType: 'test-trigger',
+        content: '/opsx:propose',
+        display: false,
+        timestamp: 0,
+      },
+      systemPrompt: 'base',
+      systemPromptOptions: emptySystemPromptOptions(dir),
+    } satisfies BeforeAgentStartEvent;
+    const result = await beforeAgentStart?.(event, ctx) as { systemPrompt?: string } | undefined;
+
+    expect(result).toBeUndefined();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

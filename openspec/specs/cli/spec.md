@@ -4462,16 +4462,24 @@ The after-read hook fires on every Read; the CLI cold start is about 0.3 s, so a
 <!-- manual -->
 ### Known Invariants
 
-- `registerOpenlore` SHALL detect proposal invocations from `BeforeAgentStartEvent.prompt`,
-  which Pi defines as the expanded user prompt. It SHALL NOT require a `messageType` field
-  on that event. — discovered via bug fix on 2026-11-02, root cause: a field absent from the
-  Pi SDK contract broke the TypeScript build and suppressed proposal instructions at runtime.
+- `registerOpenlore` SHALL read `event.prompt` for proposal detection only when
+  `event.messageType === 'user'`, because `@earendil-works/pi-coding-agent` 1.2.0+ defines
+  `BeforeAgentStartEvent` as a discriminated union (`BeforeAgentStartUserEvent |
+  BeforeAgentStartCustomEvent`) where `"custom"` events carry `message` and no `prompt`.
+  — discovered via bug fix on 2026-11-29, root cause: an earlier branch change (`edadb833`)
+  removed the `messageType` check against a stale `bun.lock` pinning Pi 1.1.0, breaking `tsc`
+  during `install.sh` once Pi updated to 1.7.0 (and diverging from `main` at 1.6.0).
 
 #### Scenario: Pi delivers a proposal event using its SDK contract
 - **GIVEN** an interactive Pi session in default context mode
-- **WHEN** `before_agent_start` supplies `/opsx:propose` in `prompt` without `messageType`
+- **WHEN** `before_agent_start` supplies a `BeforeAgentStartUserEvent` (`messageType: "user"`) with `/opsx:propose` in `prompt`
 - **THEN** the extension appends the proposal-preparation instruction
 - **AND** it omits the standing repository digest
+
+#### Scenario: Pi delivers an idle custom-message event
+- **GIVEN** an interactive Pi session in default context mode
+- **WHEN** `before_agent_start` supplies a `BeforeAgentStartCustomEvent` (`messageType: "custom"`) without `prompt`
+- **THEN** the extension omits proposal-preparation instructions
 
 - `install.sh` must build the checkout from its own repository root and expose its CLI from Bun's global `bin` directory. It must not rely on Bun's global package manifest or `bun link --global`, which can fail when that manifest lacks a package name. — discovered via bug fix on 2026-10-14, root cause: Bun's global install/link path can leave the previous `openlore` command active or fail before replacing it.
 
