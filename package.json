@@ -1,6 +1,6 @@
 {
   "name": "openlore",
-  "version": "3.8.0",
+  "version": "3.9.0",
   "description": "Persistent architectural memory and structural cognition for AI coding agents.",
   "type": "module",
   "main": "dist/api/index.js",
@@ -206,7 +206,6 @@
     "@earendil-works/pi-coding-agent": "^1.7.0",
     "@earendil-works/pi-tui": "^1.7.0",
     "@eslint/js": "^10.0.1",
-    "@fission-ai/openspec": "2.1.1",
     "@types/node": "^26.6.11",
     "@vitest/coverage-v8": "^5.1.2",
     "eslint": "^10.16.0",
@@ -214,6 +213,7 @@
     "globals": "^17.14.0",
     "memfs": "^4.80.1",
     "tsx": "^4.23.15",
+    "@fission-ai/openspec": "2.2.0",
     "typebox": "1.4.7",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.74.0",
