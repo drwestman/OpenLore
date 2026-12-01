@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 
 import openloreExtension, { createPiExtension, modelsUrl, stripMarker, isUsableConfig, readConfig, loadExistingConfig, runConfigWizard, readSpecIndex, formatToolResult, formatCallArgs, compositeToolResult, NAV_TOOLS, PI_DAEMON_PRESET, PI_EXCLUDED_CONCLUSION_TOOLS, PI_SPEC_WORKFLOW_OBSERVATIONS, PI_SPEC_WORKFLOW_EXCLUSIONS, ensureDaemon, ensureDaemonResult, callTool, isUsableDaemon, missingDaemonTools, piDaemonSpawnCommand, PiDaemonConnectionError, PI_SPEC_INDEX_MAX_DOMAINS, shouldNegativeCacheDaemonFailure, piMaySpawnDaemon, piToolSurface, PI_TOOL_SNIPPETS, PI_LEAN_TOOLS, PI_SEARCH_TOOLS, PI_ON_DEMAND_SUBSTRATE_TOOLS, PI_TOOL_GROUPS, PI_ACTIVATOR_TOOL, PI_STANDING_CONTEXT_BUDGETS, piRegisteredToolNames, estimatePiStandingTokens, formatPiStatus, piDaemonView, piDaemonStillAnnounced, piProjectRoot, piHealthCacheKey, PI_STATUS_KEY, type PiDaemonView, type PiExtensionRuntime } from './extension.js';
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { HealthResult } from '../api/health.js';
 import { TOOL_DEFINITIONS, TOOL_PRESETS } from '../cli/commands/mcp.js';
 import { startServe } from '../cli/commands/serve.js';
@@ -1096,7 +1096,7 @@ it('uses the current before-agent context root instead of the session-start root
     } as unknown as ExtensionContext;
 
     await sessionStart?.({}, firstCtx);
-    const result = await beforeAgentStart?.({ prompt: 'inspect code', systemPrompt: 'base' }, ctx) as { systemPrompt?: string } | undefined;
+    const result = await beforeAgentStart?.({ type: 'before_agent_start', messageType: 'user', prompt: 'inspect code', systemPrompt: 'base' }, ctx) as { systemPrompt?: string } | undefined;
 
     expect(result?.systemPrompt).toContain('CURRENT ROOT DIGEST');
     expect(result?.systemPrompt).not.toContain(first);
@@ -1179,7 +1179,7 @@ it('omits standing repository context by default and does not orient on the user
     } as unknown as ExtensionContext;
 
     for (const prompt of ['salut !', 'inspect the parser']) {
-      const result = await beforeAgentStart?.({ messageType: 'user', prompt, systemPrompt: 'base' }, ctx) as { systemPrompt?: string } | undefined;
+      const result = await beforeAgentStart?.({ type: 'before_agent_start', messageType: 'user', prompt, systemPrompt: 'base' }, ctx) as { systemPrompt?: string } | undefined;
       expect(result).toBeUndefined();
     }
     expect(requests).toEqual([]);
@@ -1190,24 +1190,64 @@ it('omits standing repository context by default and does not orient on the user
   }
 });
 
-it('injects only the proposal instruction for a proposal invocation in default mode', async () => {
+/** Minimal valid systemPromptOptions matching Pi's BeforeAgentStartEvent contract. */
+function emptySystemPromptOptions(cwd: string): BeforeAgentStartEvent['systemPromptOptions'] {
+  return {
+    cwd, selectedTools: [], hiddenTools: [], toolSnippets: {}, toolGuidelines: {},
+    promptGuidelines: [], appendSystemPrompt: '', sections: {}, contextFiles: [], skills: [],
+  };
+}
+
+it.each(['tui', 'rpc'])('injects only the proposal instruction for a %s proposal event in default mode', async mode => {
   const dir = await mkdtemp(join(tmpdir(), 'openlore-pi-proposal-context-'));
   try {
     await mkdir(join(dir, '.openlore', 'analysis'), { recursive: true });
     await writeFile(join(dir, '.openlore', 'analysis', 'CODEBASE.md'), 'STANDING DIGEST');
     const beforeAgentStart = registerPiHandlers().get('before_agent_start');
     const ctx = {
-      cwd: dir, mode: 'tui', hasUI: false,
+      cwd: dir, mode, hasUI: false,
       ui: { select: vi.fn(), input: vi.fn(), confirm: vi.fn(), notify: vi.fn() },
     } as unknown as ExtensionContext;
 
-    const result = await beforeAgentStart?.({
-      messageType: 'user', prompt: '/opsx:propose', systemPrompt: 'base',
-    }, ctx) as { systemPrompt?: string } | undefined;
+    const event = {
+      type: 'before_agent_start', messageType: 'user', prompt: '/opsx:propose', systemPrompt: 'base',
+      systemPromptOptions: emptySystemPromptOptions(dir),
+    } satisfies BeforeAgentStartEvent;
+    const result = await beforeAgentStart?.(event, ctx) as { systemPrompt?: string } | undefined;
 
     expect(result?.systemPrompt).toContain('[OpenLore proposal preparation]');
     expect(result?.systemPrompt).toContain('call openlore_orient with the brief');
     expect(result?.systemPrompt).not.toContain('STANDING DIGEST');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('omits proposal preparation for an idle custom-message before_agent_start event', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'openlore-pi-custom-event-'));
+  try {
+    const beforeAgentStart = registerPiHandlers().get('before_agent_start');
+    const ctx = {
+      cwd: dir, mode: 'tui', hasUI: false,
+      ui: { select: vi.fn(), input: vi.fn(), confirm: vi.fn(), notify: vi.fn() },
+    } as unknown as ExtensionContext;
+
+    const event = {
+      type: 'before_agent_start',
+      messageType: 'custom',
+      message: {
+        role: 'custom',
+        customType: 'test-trigger',
+        content: '/opsx:propose',
+        display: false,
+        timestamp: 0,
+      },
+      systemPrompt: 'base',
+      systemPromptOptions: emptySystemPromptOptions(dir),
+    } satisfies BeforeAgentStartEvent;
+    const result = await beforeAgentStart?.(event, ctx) as { systemPrompt?: string } | undefined;
+
+    expect(result).toBeUndefined();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

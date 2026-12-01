@@ -4458,3 +4458,75 @@ Clean ancestor bundle imports must apply Git changes through the same closure, r
 The after-read hook fires on every Read; the CLI cold start is about 0.3 s, so a repeat read of a briefed file must not pay it. dist/cli/hook-read.js does not load the CLI or the graph (it reads the session record and the config), settles a repeat read (marks use, records the run) and hands a first touch to the CLI with the stdin it read. A second entry name is accepted by isOpenloreCliEntryPath so the guard, doctor and uninstall treat it as OpenLore's own.
 
 **Consequences:** `openlore install` wires the `after-read` hook to `dist/cli/hook-read.js`, not `dist/cli/index.js`. A repeat read costs one Node start; without a built entry (an `npx` install) the read hook is not wired.
+
+<!-- manual -->
+### Known Invariants
+
+- `registerOpenlore` SHALL read `event.prompt` for proposal detection only when
+  `event.messageType === 'user'`, because `@earendil-works/pi-coding-agent` 1.2.0+ defines
+  `BeforeAgentStartEvent` as a discriminated union (`BeforeAgentStartUserEvent |
+  BeforeAgentStartCustomEvent`) where `"custom"` events carry `message` and no `prompt`.
+  — discovered via bug fix on 2026-11-29, root cause: an earlier branch change (`edadb833`)
+  removed the `messageType` check against a stale `bun.lock` pinning Pi 1.1.0, breaking `tsc`
+  during `install.sh` once Pi updated to 1.7.0 (and diverging from `main` at 1.6.0).
+
+#### Scenario: Pi delivers a proposal event using its SDK contract
+- **GIVEN** an interactive Pi session in default context mode
+- **WHEN** `before_agent_start` supplies a `BeforeAgentStartUserEvent` (`messageType: "user"`) with `/opsx:propose` in `prompt`
+- **THEN** the extension appends the proposal-preparation instruction
+- **AND** it omits the standing repository digest
+
+#### Scenario: Pi delivers an idle custom-message event
+- **GIVEN** an interactive Pi session in default context mode
+- **WHEN** `before_agent_start` supplies a `BeforeAgentStartCustomEvent` (`messageType: "custom"`) without `prompt`
+- **THEN** the extension omits proposal-preparation instructions
+
+- `install.sh` must build the checkout from its own repository root and expose its CLI from Bun's global `bin` directory. It must not rely on Bun's global package manifest or `bun link --global`, which can fail when that manifest lacks a package name. — discovered via bug fix on 2026-10-14, root cause: Bun's global install/link path can leave the previous `openlore` command active or fail before replacing it.
+
+#### Scenario: Install the checkout from another directory
+- **GIVEN** the checkout manifest declares OpenLore version `3.3.1`
+- **WHEN** a user invokes `install.sh` by path from outside the checkout
+- **THEN** the script builds and exposes that checkout's CLI in Bun's global `bin` directory
+- **AND** `openlore --version` matches the manifest version
+
+#### Scenario: Install succeeds with a malformed Bun global manifest
+- **GIVEN** Bun's global `package.json` is missing its `name` field
+- **WHEN** a user invokes `install.sh`
+- **THEN** the script installs the built CLI using `BUN_INSTALL/bin` or the default `$HOME/.bun/bin`
+- **AND** it verifies that the globally exposed command reports the checkout's manifest version
+
+- `install.sh` must also copy every skill directory containing `SKILL.md` from the checkout's `skills/` directory into the user's global skill directories (`~/.gemini/config/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, plus any non-symlink `~/.gemini/antigravity-cli/skills` or `~/.gemini/skills` directories), replacing stale OpenLore skill files while leaving unrelated skills untouched.
+
+#### Scenario: Sync canonical skills globally via install.sh
+- **GIVEN** the checkout contains `skills/<name>/SKILL.md` directories and global skill targets may hold outdated OpenLore copies or unrelated skills
+- **WHEN** a user invokes `install.sh`
+- **THEN** each `skills/<name>/` directory is copied cleanly into the global skill targets with permissions preserved
+- **AND** unrelated skills in those directories remain untouched
+
+- `install.sh` must also allow all OpenLore MCP tools in `~/.gemini/antigravity-cli/settings.json` by ensuring `"mcp(openlore/*)"` is present in `permissions.allow`, creating the settings file with user-only (`0600`) permissions when missing, preserving existing settings and formatting when present, skipping duplicate entries when already allowed, and refusing to overwrite invalid JSON or non-object/non-array permission fields.
+
+#### Scenario: Allow OpenLore MCP tools in Antigravity CLI settings via install.sh
+- **GIVEN** `~/.gemini/antigravity-cli/settings.json` is absent or contains existing Antigravity CLI settings without `"mcp(openlore/*)"` in `permissions.allow`
+- **WHEN** a user invokes `install.sh`
+- **THEN** `"mcp(openlore/*)"` is present in `permissions.allow` while existing keys, rules, and formatting are preserved
+- **AND** re-running `install.sh` when `"mcp(openlore/*)"` is already present leaves the file unchanged
+
+#### Scenario: Refuse to overwrite invalid or unsafe Antigravity CLI settings via install.sh
+- **GIVEN** `~/.gemini/antigravity-cli/settings.json` contains invalid JSON, non-object/non-array permission fields, or is a dangling symlink or non-regular file
+- **WHEN** a user invokes `install.sh`
+- **THEN** the existing target is left unmodified
+- **AND** `install.sh` reports the refusal to stderr and exits non-zero
+
+- `openlore install` must write into hook and MCP commands the runtime the user names with `--runtime <node|bun>` (or `OPENLORE_RUNTIME`; the flag wins), and otherwise the runtime that ran the install. It must refuse an unknown runtime, or one it cannot find, before writing anything. It must never take a runtime from a `PATH` entry that is relative or inside the current working directory. — discovered via bug report on 2026-10-20, root cause: a bun-installed `openlore` starts with `#!/usr/bin/env node`, so the installer always ran under node and recorded node in `~/.claude/settings.json`.
+
+#### Scenario: Wire bun for a bun-installed openlore
+- **GIVEN** `openlore` was installed with `install.sh`, so its CLI starts under node
+- **WHEN** a user runs `openlore install --runtime bun`
+- **THEN** every SessionStart and UserPromptSubmit hook command, and the MCP server command, launch OpenLore with the absolute path to `bun`
+
+#### Scenario: Refuse a runtime that is not installed
+- **GIVEN** `bun` is on neither `PATH` nor `$BUN_INSTALL/bin`
+- **WHEN** a user runs `openlore install --runtime bun`
+- **THEN** the command exits with status 2 and names the places it looked
+- **AND** no configuration file is written
+<!-- /manual -->
